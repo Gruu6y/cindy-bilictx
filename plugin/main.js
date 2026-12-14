@@ -86,6 +86,9 @@ function turnDetails(context, recorded) {
 function contextDetails(context, recorded) {
   if (recorded?.preparing) return;
   const { window, processingMs } = context ?? {};
+  // The host measures occupancy even on routes where Bili never sees a
+  // request. Never combine a count from one source with another's limit.
+  if (!window && recorded?.hostContext) return recorded.hostContext;
   const latest = currentReply(context, recorded);
   // Repeated sends count the prompt multiple times in turn usage. Only a
   // verified single model request can estimate occupied context this way.
@@ -115,6 +118,7 @@ function compressionDetails(sessionId) {
     return view && Date.now() - view.created <= 60000 ? { state: 'available' }
       : { state: 'unavailable', reason: 'no-fresh-view' };
   }
+  if (cindyUsageBySession.get(sessionId)?.hostCompleted) return { state:'unavailable', reason:'no-fresh-view' };
   return { state: 'waiting', reason: 'waiting-for-payload' };
 }
 
@@ -143,6 +147,9 @@ function historyFailure(state, error) {
   state.historyStatus = ['PERMISSION_DENIED', 'HISTORY_SCOPE_DENIED'].includes(error?.code) ? 'denied' : 'unavailable';
   state.historyExpires = undefined;
   state.current = undefined;
+  state.hostContext = undefined;
+  state.hostCompleted = false;
+  state.liveSample = undefined;
   if (state.historyStatus === 'denied') {
     state.revision = (state.revision ?? 0) + 1;
     state.latest = undefined;
@@ -187,21 +194,74 @@ function cindyUsage(sessionId) {
   return state;
 }
 
-// A queued send may have selected a new route long before a user message is
-// saved. Keep only the queue state and route timestamp from the bound chat.
-async function readPreparation(sessionId) {
+// Control also contains write operations. Restrict this reader to two
+// read-only probes, scoped to the companion session resolved by the caller.
+async function readHostState(sessionId) {
   if (!cindy.host?.capabilities) return;
   const caps = await cindy.host.capabilities();
-  if (!caps?.ok || !caps.hostTools?.some(service => service.group === 'history' &&
-      service.server === 'cindy_helper' && service.available && service.tools?.includes('get_task_digest'))) return;
-  const reply = await cindy.host.call('cindy_helper', 'get_task_digest', { session_id: sessionId });
-  if (reply.isError) return;
-  const digest = reply.structuredContent ?? JSON.parse(reply.content?.find(block => block.type === 'text')?.text ?? 'null');
-  if (!digest?.ok || digest.session_id !== sessionId) return;
-  return {
-    queued: digest.queued_count > 0 || digest.phase === 'provisioning',
-    switchedAt: Date.parse(digest.last_route_change?.at),
-  };
+  if (!caps?.ok) return;
+  async function probe(group, name) {
+    if (!caps.hostTools?.some(service => service.group === group && service.server === 'cindy_helper' &&
+        service.available && service.tools?.includes(name))) return;
+    try {
+      const reply = await cindy.host.call('cindy_helper', name, { session_id: sessionId });
+      if (reply.isError) return;
+      const value = reply.structuredContent ?? JSON.parse(reply.content?.find(part => part.type === 'text')?.text ?? 'null');
+      if (value?.ok && value.session_id === sessionId) return value;
+    } catch { /* Older hosts may support only a subset of the probes. */ }
+  }
+  const [digest, runtime, capacity] = await Promise.all([
+    probe('history', 'get_task_digest'),
+    probe('control', 'get_session_runtime'),
+    probe('control', 'get_session_context_window'),
+  ]);
+  const switchedAt = Math.max(Date.parse(digest?.last_route_change?.at) || 0,
+    Date.parse(runtime?.last_route_change?.at) || 0);
+  const state = { switchedAt, queued: digest?.queued_count > 0 || digest?.phase === 'provisioning' || !!runtime?.pending };
+  const used = runtime?.context_tokens;
+  const route = runtime?.effective;
+  if (state.queued || !route || !Number.isSafeInteger(used) || used < 0) return state;
+  const started = Date.parse(runtime.started_at);
+  // A route switch can precede the next turn. Its initial counter may still
+  // belong to the previous route, even after the queued input disappears.
+  if (switchedAt && !(started >= switchedAt)) return state;
+  const limit = capacity?.current_window;
+  const matched = capacity?.available === true && Number.isSafeInteger(limit) && limit > 0 &&
+    route.model && route.model === capacity.model && route.harness && route.harness === capacity.harness &&
+    (route.provider_id ?? null) === (capacity.provider_id ?? null);
+  state.measurement = { source:'cindy', used, ...(matched ? {limit, percent:Math.round(100 * used / limit)} : {}) };
+  state.route = { model:route.model, providerId:route.provider_id };
+  state.started = started;
+  state.completed = runtime.phase === 'completed' && !runtime.active;
+  state.running = runtime.phase === 'running' && runtime.active && Number.isFinite(started);
+  return state;
+}
+
+function updateHostContext(state, host, live, user, reply, active) {
+  const previous = state.liveSample;
+  state.liveSample = undefined;
+  state.hostContext = undefined;
+  state.hostCompleted = false;
+  if (!host?.measurement || state.preparing || routeChanged(host.route, live) ||
+      routeChanged(host.route, state.current)) return;
+  if (host.running) {
+    // Runtime counters have no per-sample timestamp. A new turn can start
+    // with the old counter. Require movement within this turn before use.
+    const key = JSON.stringify([host.started, host.switchedAt, host.route, user?.clientId]);
+    const used = host.measurement.used;
+    const fresh = previous?.key === key && (previous.fresh || previous.used !== used);
+    state.liveSample = {key, used, fresh};
+    if (fresh) state.hostContext = host.measurement;
+    return;
+  }
+  if (!host.completed || active || reply?.agentMeta?.turnCompleted === false ||
+      reply?.agentMeta?.endReason === 'aborted' || reply?.agentMeta?.failedSamplingAttempt ||
+      reply?.agentMeta?.samplingAttemptPending) return;
+  if (user && (!reply || (reply.agentMeta?.replyToClientId && reply.agentMeta.replyToClientId !== user.clientId) ||
+      !(Date.parse(reply.createdAt) >= Date.parse(user.createdAt)))) return;
+  if (reply && Date.parse(reply.createdAt) < Math.max(host.switchedAt, live?.turnStarted ?? 0)) return;
+  state.hostContext = host.measurement;
+  state.hostCompleted = true;
 }
 
 async function refreshCindyUsage(sessionId, { force = false } = {}) {
@@ -218,7 +278,7 @@ async function refreshCindyUsage(sessionId, { force = false } = {}) {
     const previous = contextBySession.get(sessionId);
     const [page, preparation] = await Promise.all([
       readChatUsagePage(sessionId, { roles: ['user', 'assistant'], limit: 8 }),
-      readPreparation(sessionId).catch(() => undefined),
+      readHostState(sessionId).catch(() => undefined),
     ]);
     if (state.read !== read || state.revision !== revision || state !== cindyUsageBySession.get(sessionId)) return state;
     state.historyStatus = undefined;
@@ -233,7 +293,9 @@ async function refreshCindyUsage(sessionId, { force = false } = {}) {
     const context = contextBySession.get(sessionId);
     const userAt = Date.parse(user?.createdAt);
     const payload = latestPayloads.get(sessionId);
-    const latestMeasurement = Math.max(context?.requestAt ?? 0, context?.turnStarted ?? 0, latest?.at || 0);
+    const reply = page.messages.find(m => m.sessionId === sessionId && m.role === 'assistant');
+    const latestMeasurement = Math.max(context?.requestAt ?? 0, context?.turnStarted ?? 0, latest?.at || 0,
+      preparation?.measurement && !context?.requestAt ? Date.parse(reply?.createdAt) || preparation.started || 0 : 0);
     const preparing = preparation?.queued || preparation?.switchedAt > latestMeasurement;
     state.preparing = context === previous && !activeTurns.has(sessionId) && preparing;
     // A delayed reply may be newer than turn-start but answer an older user.
@@ -256,6 +318,8 @@ async function refreshCindyUsage(sessionId, { force = false } = {}) {
     state.latest = latest;
     state.current = !activeTurns.has(sessionId) && !previousTurn && answersUser ? latest : undefined;
     const live = contextBySession.get(sessionId);
+    updateHostContext(state, context === previous && !previousTurn ? preparation : undefined,
+      live, user, reply, activeTurns.has(sessionId));
     if (!state.preparing && userAt > listeningSince && afterPayload && !live?.compressionReason &&
         live?.requestAt === undefined && currentReply(live, state)) {
       rememberContext(sessionId, { ...live, turnStarted: live?.turnStarted ?? userAt, compressionReason: 'no-payload' });
@@ -449,8 +513,8 @@ function publishContext(sessionId) {
     if (!context?.source && !companionStatusSessions.has(sessionId)) return { visible: false };
     const chinese = statusLocale === 'zh-CN';
     const label = chinese ? '上下文' : 'Context';
-    const percent = isCount(context?.percent) ? `${context.source === 'bili' ? '' : '≈'}${context.percent}%`
-      : isCount(context?.used) ? `≈${compactTokens.format(context.used)} tok` : '—';
+    const percent = isCount(context?.percent) ? `${context.percent}%`
+      : isCount(context?.used) ? `${context.source === 'cindy' ? '' : '≈'}${compactTokens.format(context.used)} tok` : '—';
     const unavailable = compressionDetails(sessionId).reason === 'no-payload'
       ? (chinese ? ' · 压缩不可用' : ' · Compression unavailable') : '';
     return { title: `${label} ${percent}${unavailable}`, visible: true };
@@ -497,6 +561,9 @@ function clearTurnMetrics(sessionId, turnStarted, details) {
     recorded.revision = (recorded.revision ?? 0) + 1;
     recorded.preparing = false;
     recorded.current = undefined;
+    recorded.hostContext = undefined;
+    recorded.hostCompleted = false;
+    recorded.liveSample = undefined;
     recorded.checked = undefined;
   }
   rememberContext(sessionId, { turnStarted, ...details });
@@ -1047,14 +1114,14 @@ async function handle(msg, payload){
         // a cached measurement against this session before returning it.
         const prior = contextBySession.get(sessionId);
         const recorded = cindyUsageBySession.get(sessionId);
-        if (prior?.requestAt !== undefined || recorded?.current || (prior?.compressionReason === 'no-payload' && recorded?.latest)) {
+        if (cindy.host?.capabilities || prior?.requestAt !== undefined || recorded?.current || (prior?.compressionReason === 'no-payload' && recorded?.latest)) {
           await refreshCindyUsage(sessionId, { force: true });
         }
         const live = contextBySession.get(sessionId);
         const refreshed = cindyUsageBySession.get(sessionId);
         const context = contextDetails(live, refreshed);
         const expired = live?.requestAt !== undefined && Date.now() - live.requestAt > 60000;
-        if (context?.source && !expired && (!refreshed?.historyStatus || activeTurns.has(sessionId))) {
+        if (context?.source && (!expired || context.source === 'cindy') && (!refreshed?.historyStatus || activeTurns.has(sessionId))) {
           status.currentContext = context;
         }
         if (live?.gateway && !expired && !refreshed?.preparing) status.currentGateway = live.gateway;

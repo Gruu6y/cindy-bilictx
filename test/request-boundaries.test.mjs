@@ -526,3 +526,137 @@ test('a queued route change hides both chips before history receives the next us
   await new Promise(setImmediate);
   assert.equal(host.contributions.get(sessionId).title,'上下文 ≈160 tok · 压缩不可用');
 });
+
+function hostMetrics(harness = 'acp', options = {}) {
+  const now = Date.now();
+  const route = { harness, model:'fixture', provider_id:'remote' };
+  const base = {ok:true,session_id:sessionId};
+  const runtime = {...base, phase:'completed', active:false, effective:route, context_tokens:350000,
+    started_at:new Date(now-800).toISOString(), current_action_summary:'private'};
+  const capacity = {...base, ...route, current_window:410000, available:false};
+  const digest = {...base, queued_count:0};
+  const messages = savedTurn('sample',now-900,now-200);
+  messages[0].agentMeta.turnUsageDetails.steps = 3;
+  const calls = [];
+  const host = createHost({resolveSession:()=>bot, worker:worker(),
+    capabilities:async()=>({ok:true,hostTools:[
+      {group:'history',server:'cindy_helper',available:true,tools:['get_task_digest']},
+      {group:'control',server:'cindy_helper',available:true,tools:['get_session_runtime','get_session_context_window']},
+    ]}),
+    chatHistory:async(server,name,args)=>{
+      calls.push([server,name,args.session_id]);
+      if (name === 'get_chat_history') return {structuredContent:{ok:true,messages}};
+      if (name === 'get_task_digest') return {structuredContent:digest};
+      if (name === 'get_session_runtime') return {structuredContent:{...runtime}};
+      if (name === 'get_session_context_window') return {structuredContent:{...capacity}};
+      throw Error('unexpected tool');
+    }, ...options});
+  return {host,messages,runtime,capacity,digest,calls,status:async()=>(await host.emit(tool('status')))[0].result};
+}
+
+for (const engine of ['acp','codex','cc','pi']) test(engine+' reads host occupancy without a Bili payload or open popover',async()=>{
+  const {host,status,capacity,calls}=hostMetrics(engine);
+  const result=await status();
+  assert.deepEqual(JSON.parse(JSON.stringify(result.currentContext)),{source:'cindy',used:350000});
+  assert.equal(result.currentCompression.state,'unavailable');
+  assert.equal((await host.emit(tool('compress',{content:'[]'})))[0].result.status,'unavailable');
+  assert.doesNotMatch(JSON.stringify(result),/private/);
+  assert.deepEqual((await read(host,'context')).context,{source:'cindy',used:350000});
+  capacity.available=true;
+  assert.equal((await status()).currentContext.percent,85);
+  assert.equal((await read(host,'context')).context.limit,410000);
+  assert.deepEqual([...new Set(calls.map(c=>c[1]))].sort(),
+    ['get_chat_history','get_session_context_window','get_session_runtime','get_task_digest']);
+  assert.ok(calls.every(([server,name,id])=>server==='cindy_helper' && (name==='get_chat_history'||id===sessionId)));
+});
+
+test('host counters can stand alone and cannot borrow another route or session’s window',async()=>{
+  const {runtime,capacity,messages,status}=hostMetrics();
+  delete messages[0].agentMeta.turnUsageDetails;
+  capacity.available=true;
+  for (const field of ['session_id','model','provider_id','harness','current_window']) {
+    const original=capacity[field];
+    capacity[field]=field==='current_window'?0:'other';
+    const {currentContext}=await status();
+    assert.equal(currentContext.used,350000);
+    assert.equal(currentContext.percent,undefined);
+    assert.equal(currentContext.limit,undefined);
+    capacity[field]=original;
+  }
+  runtime.session_id='wrong';
+  assert.equal((await status()).currentContext,undefined);
+  runtime.session_id=sessionId;
+  for(const used of [-1,1.5,Infinity,null,'350000',undefined]){
+    runtime.context_tokens=used;
+    assert.equal((await status()).currentContext,undefined);
+  }
+  runtime.context_tokens=0;
+  assert.equal((await status()).currentContext.used,0);
+});
+
+test('host usage updates the mounted indicator, clears on queue and does not replay an aborted turn',async()=>{
+  const {host,messages,runtime,digest,status}=hostMetrics('acp',{contextStatus:true});
+  await new Promise(setImmediate);
+  assert.match(host.contributions.get(sessionId).title,/350K tok/);
+  digest.queued_count=1;
+  assert.equal((await status()).currentContext,undefined);
+  digest.queued_count=0;
+  runtime.pending={source:'user'};
+  assert.equal((await status()).currentContext,undefined);
+  runtime.pending=null;
+  runtime.last_route_change={at:new Date().toISOString()};
+  assert.equal((await status()).currentContext,undefined);
+  runtime.started_at=new Date(Date.now()+10).toISOString();
+  messages.unshift(...savedTurn('next',Date.now()+5,Date.now()+30));
+  messages[0].agentMeta.endReason='aborted';
+  assert.equal((await status()).currentContext,undefined);
+  runtime.phase='running';
+  runtime.active=true;
+  await host.emit(turn('start'));
+  assert.equal((await status()).currentContext,undefined);
+  runtime.context_tokens=98000;
+  assert.equal((await status()).currentContext.used,98000);
+  runtime.phase='completed';
+  runtime.active=false;
+  messages[0].agentMeta.endReason='completed';
+  await host.emit({...turn('end',usage),data:{sessionId,usage,endReason:'completed'}});
+  assert.equal((await status()).currentContext.used,98000);
+  assert.equal(host.contributions.get(sessionId).title,'上下文 98K tok · 压缩不可用');
+});
+
+test('a Bili snapshot keeps its own limit when host usage is also available',async()=>{
+  const {host,capacity,status}=hostMetrics('pi');
+  capacity.available=true;
+  await host.emit(event());
+  const result=await status();
+  assert.equal(result.currentContext.source,'bili');
+  assert.equal(result.currentContext.limit,100);
+  assert.equal(result.currentCompression.state,'available');
+});
+
+test('a late host counter cannot replace a newer read or survive loss of the runtime capability', async()=>{
+  const first = Promise.withResolvers(), entered = Promise.withResolvers();
+  let available = true, calls = 0;
+  const {host, status} = hostMetrics('acp',{
+    capabilities:async()=>({ok:true,hostTools:[
+      {group:'control',server:'cindy_helper',available,tools:['get_session_runtime']},
+    ]}),
+    chatHistory:async(_,name)=>{
+      if(name==='get_chat_history') return {structuredContent:{ok:true,messages:[]}};
+      assert.equal(name,'get_session_runtime');
+      const runtime={ok:true,session_id:sessionId,effective:{model:'fixture',harness:'acp'},phase:'completed',
+        context_tokens:++calls===1?81000:43000};
+      if(calls===1){entered.resolve();await first.promise;}
+      return {content:[{type:'text',text:JSON.stringify(runtime)}]};
+    },
+  });
+  const old=status();
+  await entered.promise;
+  assert.equal((await status()).currentContext.used,43000);
+  first.resolve();
+  assert.equal((await old).currentContext.used,43000);
+  available=false;
+  assert.equal((await status()).currentContext,undefined);
+  assert.equal((await read(host,'context')).context,undefined);
+  assert.equal(calls,2);
+});

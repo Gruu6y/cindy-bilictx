@@ -26,6 +26,12 @@ billion-context 直接复用上游 `billion-context` 原生 `compress` 流程与
 
 > 当前仅绑定原生 `compress` 工具，未接入 `decompress`、`search_context` 与 `acp_status`。详细插件说明见 [plugin/README.zh-CN.md](plugin/README.zh-CN.md) 与 [plugin/README.md](plugin/README.md)。
 
+### 上下文用量与压缩能力
+
+0.3.5 起，伙伴主对话中的状态栏、小窗和 `status` 共用一套读数。优先采用 Bili 窗口快照，缺少快照时读取 Cindy 的 `context_tokens`，再尝试完整请求输入估算或单次请求估算。内置引擎和外置 ACP 均可使用宿主读数，包括自行管理模型的 Antigravity。引擎必须向 Cindy 上报有效数据。没有可信窗口上限时仅显示 Token 数。回合累计与最大请求输入量不能替代当前上下文用量。
+
+新增的 `control` 权限组包含任务修改能力。本插件仅对当前伙伴主聊调用 `get_session_runtime` 和 `get_session_context_window`，不修改任务。压缩仍须单独授权并收到可改写的模型请求。
+
 ### 从另一台电脑查看伙伴
 
 以 Mac mini 执行、MacBook Pro 通过 Device Link 查看同一伙伴为例，压缩取决于执行端的安装、授权和模型请求钩子。Cindy 0.1.174 和 0.1.177 在远程会话中不挂载插件状态栏，查看端看不到这两个入口。请在执行端查看 Bili 窗口和用量。也可让伙伴调用 billion-context 的 `status`，查看 `currentContext` 中当前对话的窗口估算。完整 Responses 请求原样放行时，插件可用本次输入估算占用，不累加多次请求。

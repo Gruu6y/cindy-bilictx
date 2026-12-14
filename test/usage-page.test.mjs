@@ -77,6 +77,23 @@ for (const [locale,theme,inputLabel,savedLabel,unavailable] of [
       assert.equal(nodes.get('percent').textContent,'—');
       assert.equal(nodes.get('limit-row').hidden,true);
       assert.match(nodes.get('context-note').textContent,unavailable);
+      details.context={source:'cindy',used:350000};
+      await refresh();
+      assert.equal(nodes.get('source-pill').textContent,locale==='en'?'Cindy host':'Cindy 宿主');
+      assert.equal(nodes.get('used').textContent,'350,000 tok');
+      assert.equal(nodes.get('capacity').hidden,true);
+      assert.equal(nodes.get('limit-row').hidden,true);
+      assert.match(nodes.get('context-note').textContent,unavailable);
+      details.context={...details.context,limit:500000,percent:70};
+      await refresh();
+      assert.equal(nodes.get('percent').textContent,'70%');
+      assert.equal(nodes.get('capacity-fraction').textContent,'350K / 500K tok');
+      assert.equal(nodes.get('limit-row').hidden,false);
+      details={compression:{state:'waiting'}};
+      await refresh();
+      assert.equal(nodes.get('source-pill').hidden,true);
+      assert.equal(nodes.get('capacity').hidden,true);
+      assert.equal(nodes.get('used').textContent,'—');
     } finally { await instance?.onteardown(); }
   });
 }

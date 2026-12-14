@@ -13,7 +13,7 @@
       }
     },
     "status": {
-      "description": "Read instance counters, the current companion chat’s compression status and any available context estimate with its source. Excludes chat text and credentials."
+      "description": "Read instance counters, the current companion chat’s compression status and any available context reading with its source. Excludes chat text and credentials."
     }
   }
 }

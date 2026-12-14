@@ -646,7 +646,10 @@
       set('context-title', title);
       set('occupancy', zh ? '窗口占用' : 'used');
       const sourcePill = find('source-pill');
-      if (source === 'bili') {
+      if (source === 'cindy') {
+        sourcePill.textContent = zh ? 'Cindy 宿主' : 'Cindy host';
+        sourcePill.hidden = false;
+      } else if (source === 'bili') {
         sourcePill.textContent = zh ? 'Bili 估算' : 'Bili estimate';
         sourcePill.hidden = false;
       } else if (fromLastRequest) {
@@ -663,14 +666,14 @@
       find('capacity').dataset.level = percent > 90 ? 'high' : percent > 70 ? 'elevated' : '';
       const fraction = find('capacity-fraction');
       if (known(used) && known(limit) && limit > 0) {
-        fraction.textContent = `≈ ${compact.format(used)} / ${compact.format(limit)} tok`;
+        fraction.textContent = `${source === 'cindy' ? '' : '≈ '}${compact.format(used)} / ${compact.format(limit)} tok`;
         fraction.hidden = false;
       } else {
         fraction.hidden = true;
       }
       set('used-label', zh ? '上下文用量' : 'Context usage');
       set('limit-label', zh ? '窗口上限' : 'Window limit');
-      set('used', known(used) ? '≈ ' + tokens(used) : '—');
+      set('used', known(used) ? (source === 'cindy' ? '' : '≈ ') + tokens(used) : '—');
       set('limit', tokens(limit));
       find('limit-row').hidden = !known(limit);
       find('time-row').hidden = !known(processingMs);
