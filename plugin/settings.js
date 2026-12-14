@@ -6,36 +6,29 @@ const strings = {
     logs: '日志',
     releases: '版本',
     refresh: '刷新',
-    activityTitle: '本次运行',
-    runtimeScope: '汇总本机当前插件实例收到的请求，后台重启后清零。刷新仅重新读取。增量请求原样放行，预热不计入请求数。',
-    stages: (i,r,n,s,a) => `增量放行 ${i} · 有候选范围 ${r} · 已注入提示 ${n} · 摘要提交 ${s} · 原生应用 ${a}`,
+    activityTitle: '累计运行记录',
+    runtimeScope: '更新或重启后保留。',
+    stages: (i,r,n,s,a) => `增量放行 ${i} · 可压缩 ${r} · 已提示 ${n} · 已提交 ${s} · 已应用 ${a}`,
     last: '最近处理结果',
-    folds: n => `原生账本记录 ${n} 次折叠`,
+    ledgerFoldCount: n => `折叠 ${n} 次`,
     reasons: {
       incremental:'增量请求，等待完整历史', prewarm:'预热请求', route:'不支持该路由', target:'无法确认会话',
       deadline:'请求时间不足', retained:'正文含外置内容', oversized:'正文过大', failed:'处理失败，已放行',
       'no-gateway':'未匹配 Cindy 工具入口', 'unsupported-body':'原生引擎不支持此请求形态', identity:'无法确认插件实例',
       disabled:'引擎未提供压缩工具', 'no-range':'暂无候选范围', eligible:'已有候选范围', nudged:'已注入压缩提示', folded:'视图包含压缩块',
     },
-    requests: '模型请求',
     received: '已解析',
     transforms: '已准备压缩视图',
     errors: '处理失败',
-    tracked: '近期会话',
-    recentCompressed: '近期会话压缩量',
-    recentRecovered: '近期压缩记录释放量',
-    reported: '模型上报用量（本次运行）',
-    inputTokens: '输入 tokens',
-    outputTokens: '输出 tokens',
-    cacheReadTokens: '缓存读 tokens',
-    cacheCreationTokens: '缓存写 tokens',
+    inputTokens: '未缓存输入 Token',
+    cacheCreationTokens: '缓存写入 Token',
     byProtocol: '按协议汇总',
     protocolEmpty: '暂无协议信息。',
     protocolUnknown: '未识别协议',
     protocolCounts: (sessions, requests, folds) =>
       `${sessions} 个会话 · ${requests} 次请求${folds === null ? '' : ' · ' + folds + ' 个压缩块'}`,
     sessionSearch: '搜索会话名称或 ID',
-    logSearch: '过滤会话 ID、协议或事件',
+    logSearch: '按会话 ID、协议或事件筛选',
     noMatches: '没有符合筛选条件的记录。',
     latestNotes: tag => `${tag} 发布说明`,
     allSessions: '全部 Bili 会话',
@@ -44,51 +37,54 @@ const strings = {
     sessionState: '会话状态',
     previous: '上一页',
     next: '下一页',
-    recentSessions: '本次运行的其他会话',
+    recentSessions: '近期其他会话',
     nativeSessionsLoading: '正在读取 Bili 会话…',
-    nativeSessionsFailed: '暂时无法读取 Bili 历史。可点击刷新重试。',
-    nativeSessionsEmpty: '当前引擎的内存和磁盘均无匹配的 Bili 会话。',
-    nativeCount: (matched, total) => `${matched} 个匹配会话 · 共 ${total} 个 Bili 会话`,
+    nativeSessionsFailed: '无法读取会话，请刷新重试。',
+    nativeSessionsEmpty: '没有匹配的会话。',
+    nativeCount: (matched, total) => matched === total ? `共 ${total} 个会话` : `匹配 ${matched} 个，共 ${total} 个`,
     detailLoading: '正在读取会话详情…',
-    detailFailed: '暂时无法读取详情。可关闭后重新展开。',
-    blocks: '压缩块',
+    detailFailed: '无法读取详情，请收起后重试。',
+    blocks: '压缩块数',
     activeBlock: '生效中',
     inactiveBlock: '非活跃',
     messages: '消息数',
-    usageSamples: '近期用量样本',
-    sessionTokensSaved: '压缩覆盖 token',
-    savedSoFar: '累计节省',
+    usageSamples: '近期请求用量',
+    requestNumber: '请求序号',
+    sessionTokensSaved: '已压缩原文 Token',
     contextUpper: '上下文上界',
-    globalTitle: '全局统计',
-    globalScope: '仅统计本机当前账号和插件实例中，当前引擎已保存的 Bili 会话。仅解析或放行的请求不计入。命中率、用量明细和回本只统计原生账本里可归因到单次请求的样本。Cindy 轮次累计用量在伙伴主对话的 Token 用量小窗查看。',
-    globalUnavailable: '当前引擎暂未返回全局统计。',
+    measuredTitle: 'Cindy · 伙伴主对话用量',
+    measuredScope: '统计本机使用过 Bili 的伙伴主对话，包含接入前的历史。命中率按输入量加权。',
+    measuredLoading: '正在读取用量…',
+    measuredFailed: '用量记录不完整，暂不显示合计。',
+    measuredEmpty: '暂无可用的主对话记录。',
+    measuredCoverage: u => `${u.chats} 个主对话 · ${u.turns} 轮`,
+    coverageGaps: ['输入与缓存','输出','费用'],
+    globalTitle: 'Bili · 压缩效果',
+    globalScope: '净节省和回本只计入压缩后可核实的单次请求。',
+    globalUnavailable: '暂时无法读取压缩统计。',
+    globalRenderError: '压缩统计显示失败。',
     statisticsUpgrade: '当前组件不支持此统计。前往「版本」启用内置组件。',
-    billingNote: '带 ≈ 的金额由 Bili 按已知用量和模型价格计算，用于判断压缩是否回本。实际金额以账单为准。',
+    billingNote: '美元金额按当时的参考价估算，以实际账单为准。',
     global: {
-      sessions: '会话总数', requests: '请求总数', gross: '压缩累计节省', net: '净节省', payback: '压缩回本',
-      hit: '全局缓存命中率', input: '输入 token', cached: '缓存命中 token', output: '输出 token', cost: '花费（美元）',
+      sessions: '会话总数', requests: '请求总数', gross: '累计毛节省', net: '净节省', payback: '压缩回本',
+      hit: '缓存命中率', input: '输入 Token', cached: '缓存读取 Token', output: '输出 Token', cost: '预估费用（美元）',
       lifetime: (live, history) => `${live} 当前运行中 · ${history} 历史`,
-      grossNote: '按折叠释放量 × 后续请求累计（理论上界）',
+      estimated: '历史估算',
       legacy: value => `含历史会话估算 ${value}`,
-      netNote: (repay, summary) => `已扣除折叠后重建 ${repay} 与摘要成本 ${summary}`,
-      paybackNote: (saved, spent, paid) => `省 ${saved} · 花 ${spent} · ${paid ? '已回本' : '尚未回本'}`,
-      misses: (fresh, compacted, other) => `未命中构成：新增内容 ${fresh} · 折叠后重建 ${compacted} · 未归因回补 ${other}`,
-      missMoney: (fresh, compacted, other) => `折算：新增内容 ${fresh} · 折叠后重建 ${compacted} · 未归因回补 ${other}`,
-      freshCost: cost => `其中未命中部分折合 ${cost}`,
-      savedMoney: cost => `折合省钱 ${cost}`,
+      netNote: (repay, summary) => `已扣除缓存重建 ${repay} 和摘要 ${summary} Token`,
+      paybackNote: (saved, spent, paid) => `毛节省 ${saved} · 净成本 ${spent} · ${paid ? '已回本' : '尚未回本'}`,
     },
     dashboardError: '暂时无法读取 Bili 运行数据。',
-    sessionEmpty: '本次运行尚未处理已授权的会话。',
-    logScope: '最近 100 条插件运行事件，随本次运行保留。',
-    logEmpty: '本次运行暂无日志。',
+    sessionEmpty: '尚未记录已授权的会话。',
+    logScope: '仅保留最近 100 条。',
+    logEmpty: '暂无日志。',
     mainChat: '伙伴主对话',
     task: '任务',
-    windowUse: '上下文估算 / 窗口上限',
+    windowUse: '上下文用量 / 窗口上限',
     requestInput: '请求输入估算',
-    compressed: '累计压缩',
+    compressed: '累计压缩 Token',
     time: '最近处理耗时',
     folds: '近期压缩记录',
-    foldCount: '压缩块',
     foldCounts: '原文 → 摘要',
     states: {
       received: '已解析请求', prepared: '已准备压缩视图', folded: '已应用压缩视图',
@@ -118,10 +114,9 @@ const strings = {
     removed: '已删除所选本地组件。',
     loading: '正在读取组件版本…',
     unavailable: '无法读取当前版本',
-    checking: '正在检查上游稳定版…',
-    current: version => '已是最新稳定版（' + version + '）。',
+    current: version => `${version} 已是最新稳定版。`,
     enableBundled: version => '启用内置组件 ' + version,
-    bundledAvailable: version => '可手动启用随包提供的 Bili ' + version + '。启用后可在本地版本管理中恢复旧版。',
+    bundledAvailable: '启用后，可在「本地版本管理」中恢复旧版。',
     migrationTitle: '开发版数据迁移',
     migration: {
       export: '为同一 Cindy 账号的市场版准备当前 Bili 版本、会话和用量的快照。',
@@ -129,12 +124,12 @@ const strings = {
       'import-waiting': '如曾使用本地开发版，请先在该副本的「版本」页准备快照。',
       'import-ready': '已找到此账号准备的快照。导入后将继续使用原来的 Bili 版本及状态。',
       imported: '已导入开发版的 Bili 版本、会话和用量。',
-      'in-use': '市场版已有本地状态。该副本将继续使用自己的状态。',
+      'in-use': '市场版已有数据，将继续使用。',
     },
     migrationExport: '准备迁移快照',
     migrationImport: '导入开发版状态',
     migrationFailed: '迁移操作未完成，请稍后重试。',
-    newer: version => '最新稳定版 ' + version + ' 可以安装。旧版本可在「本地版本管理」中恢复。',
+    newer: version => `可启用稳定版 ${version}。`,
     awaitingBundle: version => '上游已发布 ' + version + '。请更新 Cindy 插件包后再切换引擎。',
     updated: version => '已启用 Bili 引擎 v' + version + '。',
     ahead: latest => '当前版本高于上游最新稳定版（' + latest + '）。',
@@ -160,18 +155,11 @@ const strings = {
     logs: 'Logs',
     releases: 'Versions',
     refresh: 'Refresh',
-    activityTitle: 'Current run',
-    requests: 'Model requests',
+    activityTitle: 'Recorded activity',
     received: 'Parsed',
     transforms: 'Prepared for folding',
     errors: 'Processing failures',
-    tracked: 'Recent sessions',
-    recentCompressed: 'Compressed tokens in recent sessions',
-    recentRecovered: 'Context reclaimed by recent folds',
-    reported: 'Model-reported usage in this run',
-    inputTokens: 'Input tokens',
-    outputTokens: 'Output tokens',
-    cacheReadTokens: 'Cache read tokens',
+    inputTokens: 'Uncached input tokens',
     cacheCreationTokens: 'Cache write tokens',
     byProtocol: 'By protocol',
     protocolEmpty: 'No protocol observations yet.',
@@ -188,62 +176,65 @@ const strings = {
     sessionState: 'Session state',
     previous: 'Previous',
     next: 'Next',
-    recentSessions: 'Other sessions in this run',
+    recentSessions: 'Other recent sessions',
     nativeSessionsLoading: 'Reading Bili sessions…',
     nativeSessionsFailed: 'Bili history is unavailable. Refresh to retry.',
-    nativeSessionsEmpty: 'No matching Bili sessions in memory or on disk.',
-    nativeCount: (matched, total) => `${matched} matching · ${total} Bili sessions total`,
+    nativeSessionsEmpty: 'No matching sessions.',
+    nativeCount: (matched, total) => matched === total ? `Sessions ${total}` : `${matched} of ${total} sessions`,
     detailLoading: 'Reading session details…',
     detailFailed: 'Details are unavailable. Close and reopen to retry.',
-    blocks: 'Compression blocks',
+    blocks: 'Compression block count',
     activeBlock: 'Active',
     inactiveBlock: 'Inactive',
     messages: 'Messages',
-    usageSamples: 'Recent usage samples',
-    sessionTokensSaved: 'Tokens covered by compression',
-    savedSoFar: 'Saved so far',
+    usageSamples: 'Recent request usage',
+    requestNumber: 'Request no.',
+    sessionTokensSaved: 'Compressed source tokens',
     contextUpper: 'Context upper bound',
-    runtimeScope: 'Across sessions in this plugin instance on this computer. Restarting the background resets these counters. Refresh only reads them. Incremental requests pass through. Warmups are excluded.',
+    runtimeScope: 'Retained across updates and restarts.',
     stages: (i,r,n,s,a) => `Incremental ${i} · With ranges ${r} · Nudges injected ${n} · Summaries submitted ${s} · Applied by Bili ${a}`,
     last: 'Latest result',
-    folds: n => `${n} folds in the native ledger`,
+    ledgerFoldCount: n => `Folds ${n}`,
     reasons: {
       incremental:'Incremental request, awaiting full history', prewarm:'Warmup', route:'Unsupported route', target:'Unresolved session',
       deadline:'Insufficient time', retained:'Externalized content', oversized:'Payload too large', failed:'Processing failed, passed through',
       'no-gateway':'No matching Cindy tool gateway', 'unsupported-body':'Unsupported request shape', identity:'Unknown plugin instance',
       disabled:'Compression tool unavailable', 'no-range':'No candidate ranges', eligible:'Candidate ranges available', nudged:'Compression nudge injected', folded:'View contains folded blocks',
     },
-    globalTitle: 'Global statistics',
-    globalScope: 'Covers sessions saved by the current Bili engine for this account and plugin instance on this computer. Parse-only and bypassed requests are excluded. Cache hit rate, usage details, and payback use native-ledger samples tied to individual requests. Cindy turn totals are available in the companion chat’s Token usage popover.',
-    globalUnavailable: 'This engine has yet to return global statistics.',
+    measuredTitle: 'Cindy · Companion usage',
+    measuredScope: 'Includes earlier turns in local companion chats that have used Bili. The hit rate is weighted by input tokens.',
+    measuredLoading: 'Loading usage…',
+    measuredFailed: 'Totals are hidden because usage records are incomplete.',
+    measuredEmpty: 'No companion usage available yet.',
+    measuredCoverage: u => `Chats ${u.chats} · Turns ${u.turns}`,
+    coverageGaps: ['Input and cache','Output','Cost'],
+    globalTitle: 'Bili · Compression results',
+    globalScope: 'Net savings and payback include only verified individual requests after compression.',
+    globalUnavailable: 'Compression statistics are unavailable.',
+    globalRenderError: 'Could not display compression statistics.',
     statisticsUpgrade: 'This component lacks these statistics. Open Versions to enable the bundled component.',
-    billingNote: 'Bili estimates amounts marked ≈ from known usage and model prices. Check your bill for actual charges.',
+    billingNote: 'USD estimates use reference rates at the time of each request. Check your bill for actual charges.',
     global: {
       sessions: 'Sessions', requests: 'Requests', gross: 'Gross token savings', net: 'Net token savings',
-      payback: 'Compression payback', hit: 'Global cache hit rate', input: 'Input tokens',
-      cached: 'Cache hit tokens', output: 'Output tokens', cost: 'Spend (USD)',
+      payback: 'Compression payback', hit: 'Cache hit rate', input: 'Input tokens',
+      cached: 'Cache read tokens', output: 'Output tokens', cost: 'Estimated cost (USD)',
       lifetime: (live, history) => `${live} live · ${history} historical`,
-      grossNote: 'Reclaimed tokens per fold × subsequent requests (upper bound)',
+      estimated: 'Historical estimate',
       legacy: value => `Includes ${value} estimated for older sessions`,
       netNote: (repay, summary) => `After ${repay} tokens of cache rebuilds and ${summary} tokens for summaries`,
-      paybackNote: (saved, spent, paid) => `Saved ${saved} · spent ${spent} · ${paid ? 'paid back' : 'yet to pay back'}`,
-      misses: (fresh, compacted, other) => `Cache misses: new content ${fresh} · fold rebuilds ${compacted} · unattributed refill ${other}`,
-      missMoney: (fresh, compacted, other) => `Estimated cost: new content ${fresh} · fold rebuilds ${compacted} · unattributed refill ${other}`,
-      freshCost: cost => `Estimated uncached input cost ${cost}`,
-      savedMoney: cost => `Estimated savings ${cost}`,
+      paybackNote: (saved, spent, paid) => `Gross ${saved} · net cost ${spent} · ${paid ? 'paid back' : 'yet to pay back'}`,
     },
     dashboardError: 'Bili activity is currently unavailable.',
-    sessionEmpty: 'Bili has yet to process an authorized session in this run.',
-    logScope: 'The latest 100 plugin events from this run.',
-    logEmpty: 'No events in this run yet.',
+    sessionEmpty: 'No authorized sessions recorded yet.',
+    logScope: 'Only the last 100 events are kept.',
+    logEmpty: 'No events yet.',
     mainChat: 'Companion main chat',
     task: 'Task',
-    windowUse: 'Estimated context / limit',
+    windowUse: 'Context usage / window limit',
     requestInput: 'Estimated request input',
-    compressed: 'Cumulative compressed tokens',
+    compressed: 'Total compressed tokens',
     time: 'Latest processing time',
     folds: 'Recent folds',
-    foldCount: 'Fold count',
     foldCounts: 'Original → summary',
     states: {
       received: 'Request parsed', prepared: 'Compression view prepared', folded: 'Compressed view applied',
@@ -273,10 +264,9 @@ const strings = {
     removed: 'Deleted the selected local component.',
     loading: 'Reading component version…',
     unavailable: 'Version unavailable',
-    checking: 'Checking upstream stable releases…',
-    current: version => 'Up to date with the latest stable release (' + version + ').',
+    current: version => `${version} is the latest stable release.`,
     enableBundled: version => 'Enable bundled component ' + version,
-    bundledAvailable: version => 'Bundled Bili ' + version + ' is available to enable. You can restore your previous version under Local versions.',
+    bundledAvailable: 'After switching, you can restore the previous version under Local versions.',
     migrationTitle: 'Development data migration',
     migration: {
       export: 'Prepare a snapshot of your current Bili version, sessions, and usage for the marketplace copy under this Cindy account.',
@@ -284,12 +274,12 @@ const strings = {
       'import-waiting': 'If you used the local development copy, prepare a snapshot from its Versions tab.',
       'import-ready': 'A snapshot prepared under this account is ready. Import it to keep your original Bili version and state.',
       imported: 'Imported the Bili version, sessions, and usage from the development copy.',
-      'in-use': 'This marketplace copy already has local data and will continue to use it.',
+      'in-use': 'The marketplace copy will keep its existing data.',
     },
     migrationExport: 'Prepare snapshot',
     migrationImport: 'Import development data',
     migrationFailed: 'The migration did not complete. Please try again.',
-    newer: version => 'The latest stable release, ' + version + ', is ready to install. You can restore the previous version under Local versions.',
+    newer: version => `Stable release ${version} is ready to enable.`,
     awaitingBundle: version => 'Upstream ' + version + ' is available. Update the Cindy plugin package to switch to this engine version.',
     updated: version => 'Bili Engine v' + version + ' is now active.',
     ahead: latest => 'Current version is newer than the latest stable release (' + latest + ').',
@@ -468,66 +458,95 @@ async function init() {
     const live = o?.live;
     const total = o?.sessions;
     const payback = o?.paybackUsdTotal;
+    const receipts = o?.foldReceipts;
+    const priced = o?.pricedFoldReceipts;
+    const coverage = receipts > 0 ? (isZh ? `已核对 ${receipts} 次请求` : `Verified requests ${receipts}`) : '';
+    const waiting = receipts === 0 ? (isZh ? '等待压缩后的单次请求回执' : 'Waiting for a verified post-fold receipt') : '';
+    const missingPrice = receipts > priced ? (isZh ? `${receipts-priced} 次缺少报价，暂不结算` : `Missing rates for ${receipts-priced} requests`) : '';
     const balance = payback ? payback.saved - payback.spent : null;
-    const cost = o?.costUsdSplitTotal;
-    const missUsd = o?.missSplitUsdTotal;
-    const miss = value => `${amount(value)} (−${percent.format(100 * value / o.missInputTotal)}%)`;
-    const missNote = o?.missInputTotal > 0
-      ? g.misses(miss(o.missNewTotal), miss(o.missCompTotal), miss(o.missTtlTotal)) : '';
-    const missMoney = missUsd ? g.missMoney(usd(missUsd.n), usd(missUsd.c), usd(missUsd.x)) : '';
-    const grossNote = o?.hasFoldData ? g.grossNote : '';
-    const legacyNote = o?.savedEstimated > 0 ? g.legacy(amount(o.savedEstimated)) : '';
-    const hitKnown = Number.isFinite(o?.hitPct);
-    const hitTone = hitKnown ? (o.hitPct >= 70 ? 'success' : o.hitPct >= 30 ? '' : 'warning') : '';
+    const legacyNote = o?.savedEstimated > 0 && o.savedEstimated < o.grossSavedTotal
+      ? g.legacy(amount(o.savedEstimated)) : o?.savedEstimated > 0 ? g.estimated : '';
     const paybackHero = payback ? (balance >= 0 ? 'is-hero-success' : 'is-hero-warning') : 'is-hero-accent';
 
     globalMetrics.replaceChildren(
       globalTile(g.payback, usd(balance) || '—', {
         span: 'is-half',
         hero: paybackHero,
-        notes: [payback ? g.paybackNote(usd(payback.saved), usd(payback.spent), balance >= 0) : ''],
+        notes: [payback ? g.paybackNote(usd(payback.saved), usd(payback.spent), balance >= 0) : missingPrice || waiting, coverage],
       }),
       globalTile(g.net, amount(o?.hasFoldData ? o.netSavedTotal : null), {
         span: 'is-half',
         hero: o?.hasFoldData ? 'is-hero-accent' : '',
-        notes: o?.hasFoldData ? [g.netNote(amount(o.repayTotal), amount(o.summaryCostTotal)), payback ? usd(o.savedUsdTotal) : ''] : [],
-      }),
-      globalTile(g.hit, hitKnown ? percent.format(o.hitPct) + '%' : '—', {
-        span: 'is-full',
-        hero: hitKnown && o.hitPct >= 70 ? 'is-hero-success' : 'is-hero-accent',
-        meterPct: hitKnown ? o.hitPct : null,
-        meterTone: hitTone,
-        notes: [missNote, missMoney],
+        notes: o?.hasFoldData ? [Number.isFinite(o.measuredGross) && o.measuredGross !== o.grossSavedTotal ? (isZh ? '已核对毛节省 ' : 'Verified gross savings ') + amount(o.measuredGross) : '',
+          g.netNote(amount(o.repayTotal), amount(o.summaryCostTotal))] : [],
       }),
       globalTile(g.gross, amount(o?.hasFoldData || o?.savedEstimated > 0 ? o.grossSavedTotal : null), {
-        span: 'is-half',
-        notes: [grossNote, legacyNote, payback ? usd(o.savedUsdGrossTotal) : ''],
+        notes: [legacyNote],
       }),
-      globalTile(g.cost, cost ? usd(o.costUsdTotal) : '—', {
-        span: 'is-half',
-        notes: [payback && g.savedMoney(usd(o.savedUsdTotal))],
-      }),
-      globalTile(g.input, amount(o?.inputTokens || null), { notes: [cost && g.freshCost(usd(cost.i))] }),
-      globalTile(g.cached, amount(o?.inputTokens > 0 && o.hitPct != null ? o.cachedTokens : null), { notes: [cost && usd(cost.r)] }),
-      globalTile(g.output, amount(o?.outputTokens || null), { notes: [cost && usd(cost.o)] }),
       globalTile(g.sessions, amount(total), {
-        span: 'is-half',
         notes: [Number.isFinite(live) && Number.isFinite(total) ? g.lifetime(amount(live), amount(total - live)) : ''],
       }),
-      globalTile(g.requests, amount(o?.requests), { span: 'is-half',
-        notes: Number.isFinite(o?.foldsTotal) ? [labels.folds(amount(o.foldsTotal))] : [] }),
+      globalTile(g.requests, amount(o?.requests), {
+        notes: Number.isFinite(o?.foldsTotal) ? [labels.ledgerFoldCount(number.format(o.foldsTotal))] : [] }),
     );
   }
 
+  let measuredLoading = false;
+  async function refreshMeasured() {
+    if (measuredLoading) return;
+    measuredLoading = true;
+    const status = document.querySelector('#measured-status');
+    const metrics = document.querySelector('#measured-metrics');
+    status.textContent = labels.measuredLoading;
+    metrics.replaceChildren();
+    try {
+      const reply = await ask('measured-overview',60000);
+      if (!reply.ok || !reply.usage) throw Error('No usage');
+      const u = reply.usage;
+      if (!u.turns) { status.textContent = labels.measuredEmpty; return; }
+      const g = labels.global;
+      const rate = u.cacheInput > 0 ? 100 * u.cacheHits / u.cacheInput : null;
+      const amount = n => Number.isFinite(n) ? compact.format(n) : '—';
+      metrics.replaceChildren(
+        globalTile(g.hit, rate === null ? '—' : percent.format(rate)+'%', {
+          span:'is-half',hero:'is-hero-accent',meterPct:rate,
+        }),
+        globalTile(g.cost, u.pricedTurns ? '≈ '+dollars.format(u.costUsd) : '—', {span:'is-half'}),
+        globalTile(g.input, amount(u.cacheTurns ? u.cacheInput : null), {
+          notes: [u.cacheWrites > 0 ? labels.cacheCreationTokens + ' ' + amount(u.cacheWrites) : ''],
+        }),
+        globalTile(g.cached, amount(u.cacheTurns ? u.cacheHits : null)),
+        globalTile(g.output, amount(u.output)),
+      );
+      const coverage = [labels.measuredCoverage(u)];
+      [u.cacheTurns,u.outputTurns,u.pricedTurns].forEach((count,index) => {
+        if (count < u.turns) {
+          const name = labels.coverageGaps[index];
+          coverage.push(isZh ? `${name}覆盖 ${count} 轮` : `${name} recorded for ${count} turns`);
+        }
+      });
+      status.textContent = coverage.join(' · ');
+    } catch {
+      status.textContent = labels.measuredFailed;
+    } finally {
+      measuredLoading = false;
+    }
+  }
+
   async function refreshGlobal() {
+    void refreshMeasured();
     if (globalLoading) return;
     globalLoading = true;
     globalError.hidden = true;
+    let received = false;
     try {
       const result = await ask('native-overview');
       if (!result.ok || !result.overview) throw Error('Global statistics unavailable');
+      received = true;
       renderGlobal(result.overview);
     } catch {
+      globalError.textContent = received ? labels.globalRenderError
+        : needsStatisticsUpgrade ? labels.statisticsUpgrade : labels.globalUnavailable;
       globalError.hidden = false;
     } finally {
       globalLoading = false;
@@ -573,15 +592,16 @@ async function init() {
       metrics.append(metric(contextLabel, prefix + compact.format(context.tokens) + limit, undefined, session.contextWindow > 0 ? 'is-span-2' : undefined));
     }
     for (const [label, value] of [
-      [labels.requests, session.requests], [labels.blocks, session.blocks],
-      [labels.sessionTokensSaved, session.tokensSaved], [labels.inputTokens, session.inputTokens || null],
-      [labels.cacheReadTokens, session.cacheHitPct != null ? session.cachedTokens : null],
-      [labels.outputTokens, session.outputTokens || null], [labels.global.gross, session.grossSaved],
+      [labels.global.requests, session.requests], [labels.blocks, session.blocks],
+      [labels.sessionTokensSaved, session.tokensSaved], [labels.global.input, session.inputTokens || null],
+      [labels.global.cached, session.cacheHitPct != null ? session.cachedTokens : null],
+      [labels.global.output, session.outputTokens || null], [labels.global.gross, session.grossSaved],
       [labels.global.net, session.netSaved],
     ]) {
       if (Number.isFinite(value)) metrics.append(metric(label, number.format(value)));
     }
     if (Number.isFinite(session.cacheHitPct)) metrics.append(metric(labels.global.hit, percent.format(session.cacheHitPct) + '%'));
+    if (Number.isFinite(session.paybackUsd)) metrics.append(metric(labels.global.payback, '≈ ' + dollars.format(session.paybackUsd)));
     if (Number.isFinite(session.costUsd)) metrics.append(metric(labels.global.cost, '≈ ' + dollars.format(session.costUsd)));
     panel.replaceChildren(metrics);
 
@@ -604,7 +624,7 @@ async function init() {
         row.append(left, right);
         list.append(row);
       }
-      panel.append(element('h3', labels.blocks, 'card-title fold-title'), list);
+      panel.append(element('h3', labels.foldCounts, 'card-title fold-title'), list);
     }
 
     if (session.folds?.length) {
@@ -615,7 +635,7 @@ async function init() {
         if (Number.isFinite(f.at) && f.at > 0) left.append(time(f.at, 'fold-time'));
         left.append(
           element('span', `#${f.seq}`, 'mini-chip'),
-          element('span', `${labels.savedSoFar} ${compact.format(f.savedSoFar)}`, 'session-meta'),
+          element('span', `${labels.global.gross} ${compact.format(f.savedSoFar)}`, 'session-meta'),
         );
         const right = element('span', undefined, 'fold-right');
         right.append(`${compact.format(f.originalTokens)} → ${compact.format(f.summaryTokens)}`);
@@ -628,19 +648,32 @@ async function init() {
     }
 
     if (session.usageSamples?.length) {
-      const list = element('ul', undefined, 'fold-list');
-      for (const s of session.usageSamples) {
-        const row = element('li');
-        const left = element('span', undefined, 'fold-left');
-        if (Number.isFinite(s.at) && s.at > 0) left.append(time(s.at, 'fold-time'));
-        left.append(element('span', `#${s.seq}`, 'mini-chip'));
-        const right = element('span',
-          `${compact.format(s.input)} in · ${compact.format(s.cached)} cache · ${compact.format(s.output)} out`,
-          'fold-right session-meta');
-        row.append(left, right);
-        list.append(row);
+      const table = element('table', undefined, 'request-usage');
+      table.append(element('caption', labels.usageSamples, 'card-title fold-title'));
+      const head = element('thead');
+      const columns = element('tr');
+      for (const label of [labels.requestNumber,labels.global.input,labels.global.cached,labels.global.output]) {
+        const th = element('th',label);
+        th.scope = 'col';
+        columns.append(th);
       }
-      panel.append(element('h3', labels.usageSamples, 'card-title fold-title'), list);
+      head.append(columns);
+      const rows = element('tbody');
+      for (const sample of session.usageSamples) {
+        const row = element('tr');
+        const th = element('th', '#' + sample.seq);
+        th.scope = 'row';
+        if (Number.isFinite(sample.at) && sample.at > 0) th.append(time(sample.at, 'fold-time'));
+        row.append(th);
+        for (const count of [sample.input,sample.cached,sample.output]) {
+          const cell = element('td',Number.isFinite(count) ? compact.format(count) : '—');
+          if (Number.isFinite(count)) cell.title = number.format(count);
+          row.append(cell);
+        }
+        rows.append(row);
+      }
+      table.append(head,rows);
+      panel.append(table);
     }
   }
 
@@ -773,33 +806,17 @@ async function init() {
   prev.addEventListener('click', () => { nativePage--; void refreshNativeSessions(); });
   next.addEventListener('click', () => { nativePage++; void refreshNativeSessions(); });
 
-  function renderRunComposition(stats) {
-    const parts = [
-      ['run-seg-cached', Number.isFinite(stats.cacheReadTokens) ? stats.cacheReadTokens : 0],
-      ['run-seg-created', Number.isFinite(stats.cacheCreationTokens) ? stats.cacheCreationTokens : 0],
-      ['run-seg-input', Number.isFinite(stats.inputTokens) ? stats.inputTokens : 0],
-      ['run-seg-output', Number.isFinite(stats.outputTokens) ? stats.outputTokens : 0],
-    ];
-    const sum = parts.reduce((acc, [, v]) => acc + Math.max(0, v), 0);
-    const bar = document.querySelector('#run-composition');
-    bar.hidden = sum <= 0;
-    if (sum > 0) {
-      for (const [id, val] of parts) {
-        const seg = document.getElementById(id);
-        seg.hidden = val <= 0;
-        seg.style.flexGrow = String(Math.max(0, val));
-      }
-    }
-  }
-
   function renderDashboard(data) {
+    const warning = document.querySelector('#history-warning');
+    warning.hidden = data.stats.historyAvailable !== false;
+    warning.textContent = isZh ? '历史读写失败，累计数据可能不完整。原有记录仍保留。'
+      : 'Activity history is unavailable. Totals may be incomplete. Existing records are retained.';
     for (const count of document.querySelectorAll('[data-count]')) {
       const value = data.stats[count.dataset.count];
       count.textContent = Number.isFinite(value) ? number.format(value) : '—';
     }
     const errCell = document.querySelector('[data-error-cell]');
     if (errCell) errCell.classList.toggle('is-danger', Number.isFinite(data.stats.errors) && data.stats.errors > 0);
-    renderRunComposition(data.stats);
     const {stages, lastReason} = data.stats;
     document.querySelector('#compression-stages').textContent = stages ? labels.stages(
       number.format(stages.incremental), number.format(stages.rangesOffered),
@@ -864,7 +881,7 @@ async function init() {
 
       const body = element('div', undefined, 'session-body');
       const metrics = element('dl', undefined, 'metric-grid');
-      metrics.append(metric(labels.requests, number.format(session.requests)));
+      metrics.append(metric(labels.global.requests, number.format(session.requests)));
       if (Number.isFinite(session.processingMs)) metrics.append(metric(labels.time, duration(session.processingMs)));
       if (view) {
         const limit = view.windowLimit > 0
@@ -872,12 +889,14 @@ async function init() {
           : '';
         metrics.append(metric(labels.windowUse, '≈' + compact.format(view.windowTokens) + limit));
         metrics.append(metric(labels.compressed, number.format(view.compressedTokens)));
-        if (Number.isFinite(view.foldCount)) metrics.append(metric(labels.foldCount, number.format(view.foldCount)));
+        if (Number.isFinite(view.foldCount)) metrics.append(metric(labels.blocks, number.format(view.foldCount)));
       } else if (Number.isFinite(session.inputTokens)) {
         metrics.append(metric(labels.requestInput, '≈' + number.format(session.inputTokens)));
       }
+      const usageNames = {inputTokens:labels.inputTokens,cacheReadTokens:labels.global.cached,
+        cacheCreationTokens:labels.cacheCreationTokens,outputTokens:labels.global.output};
       for (const [field, value] of Object.entries(session.usage ?? {})) {
-        metrics.append(metric(labels[field], number.format(value)));
+        if (usageNames[field]) metrics.append(metric(usageNames[field], number.format(value)));
       }
       body.append(metrics);
       if (view?.recentFolds?.length) {
@@ -1047,8 +1066,8 @@ async function init() {
     if (!update.hidden) {
       const version = 'v' + component.bundledVersion;
       update.textContent = labels.enableBundled(version);
-      updateHint.textContent = labels.bundledAvailable(version);
-      versionTab.setAttribute('aria-label', labels.releases + ' · ' + updateHint.textContent);
+      updateHint.textContent = labels.bundledAvailable;
+      versionTab.setAttribute('aria-label', labels.releases + ' · ' + update.textContent);
     } else versionTab.removeAttribute('aria-label');
     const migrationState = state.migration;
     migration.hidden = !labels.migration[migrationState];
@@ -1058,7 +1077,8 @@ async function init() {
     migrationAction.hidden = !migrationCommand;
     migrationAction.textContent = migrationState === 'export' ? labels.migrationExport : labels.migrationImport;
     needsStatisticsUpgrade = Boolean(component?.bundledUpdate && !component.diagnostics);
-    globalError.textContent = needsStatisticsUpgrade ? labels.statisticsUpgrade : labels.globalUnavailable;
+    if (needsStatisticsUpgrade && globalError.textContent === labels.globalUnavailable)
+      globalError.textContent = labels.statisticsUpgrade;
     if (needsStatisticsUpgrade && !nativeAvailable && nativeInfo.textContent === labels.nativeSessionsFailed)
       nativeInfo.textContent = labels.statisticsUpgrade;
     setButtonsDisabled(busy || state.active);
@@ -1224,7 +1244,7 @@ async function init() {
     const state = await ask('maintenance-status', 65000);
     if (!state.ok) return;
     progress.hidden = false;
-    setNotice(labels.checking, 'info');
+    setNotice('');
     try {
       const result = await ask('check-upstream');
       if (result.ok && result.notes) {

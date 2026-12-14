@@ -46,6 +46,12 @@
     <p id="dashboard-error" class="notice" data-tone="error" role="status" hidden></p>
 
     <section id="overview" class="pane" role="tabpanel" aria-labelledby="tab-overview" tabindex="0">
+      <section class="card" aria-labelledby="measured-title">
+        <h3 id="measured-title" class="card-title" data-label="measuredTitle"></h3>
+        <p class="info-hint" data-label="measuredScope"></p>
+        <dl id="measured-metrics" class="global-metrics"></dl>
+        <p id="measured-status" class="footnote" role="status"></p>
+      </section>
       <section class="card" aria-labelledby="global-title">
         <div class="card-head">
           <div>
@@ -64,33 +70,15 @@
           <h3 id="activity-title" class="card-title" data-label="activityTitle"></h3>
         </div>
         <p class="info-hint" data-label="runtimeScope"></p>
+        <p id="history-warning" class="notice" data-tone="warning" role="status" hidden></p>
         <dl id="overview-metrics" class="metric-grid metric-grid-run">
-          <div class="stat-cell"><dt data-label="requests"></dt><dd data-count="requests">—</dd></div>
           <div class="stat-cell"><dt data-label="received"></dt><dd data-count="received">—</dd></div>
           <div class="stat-cell is-accent"><dt data-label="transforms"></dt><dd data-count="transforms">—</dd></div>
           <div class="stat-cell" data-error-cell><dt data-label="errors"></dt><dd data-count="errors">—</dd></div>
-          <div class="stat-cell"><dt data-label="tracked"></dt><dd data-count="tracked">—</dd></div>
-          <div class="stat-cell is-success"><dt data-label="recentCompressed"></dt><dd data-count="recentCompressed">—</dd></div>
-          <div class="stat-cell is-success"><dt data-label="recentRecovered"></dt><dd data-count="recentRecovered">—</dd></div>
         </dl>
 
         <p class="footnote" id="compression-stages"></p>
         <p class="info-hint" id="latest-reason"></p>
-        <div class="sub-section">
-          <h3 class="card-title" data-label="reported"></h3>
-          <div id="run-composition" class="composition-bar" hidden>
-            <span id="run-seg-cached" class="comp-seg comp-cached"></span>
-            <span id="run-seg-created" class="comp-seg comp-created"></span>
-            <span id="run-seg-input" class="comp-seg comp-input"></span>
-            <span id="run-seg-output" class="comp-seg comp-output"></span>
-          </div>
-          <dl class="metric-grid metric-grid-usage">
-            <div class="stat-cell"><dt><span class="legend-dot dot-input" aria-hidden="true"></span><span data-label="inputTokens"></span></dt><dd data-count="inputTokens">—</dd></div>
-            <div class="stat-cell"><dt><span class="legend-dot dot-output" aria-hidden="true"></span><span data-label="outputTokens"></span></dt><dd data-count="outputTokens">—</dd></div>
-            <div class="stat-cell"><dt><span class="legend-dot dot-cached" aria-hidden="true"></span><span data-label="cacheReadTokens"></span></dt><dd data-count="cacheReadTokens">—</dd></div>
-            <div class="stat-cell"><dt><span class="legend-dot dot-created" aria-hidden="true"></span><span data-label="cacheCreationTokens"></span></dt><dd data-count="cacheCreationTokens">—</dd></div>
-          </dl>
-        </div>
       </section>
 
       <section class="card" aria-labelledby="protocol-title">

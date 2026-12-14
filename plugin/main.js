@@ -1,12 +1,13 @@
 // Native Bili adapter for Cindy-authorized main chats and individually selected tasks.
 const channel=new BroadcastChannel('billion-candy');
 const stats={requests:0,received:0,transforms:0,blocks:0,errors:0,state:'waiting'};
-// These counters describe this brain's lifetime, across its authorized sessions.
+// Accumulate diagnostic counters across upgrades of this plugin instance.
 // Only static reason codes and counts are exposed, never request text or tool arguments.
 const stages = { incremental:0, prewarm:0, rangesOffered:0, nudges:0, unreported:0, submitted:0, applied:0 };
-const runtimeStatus = () => ({...stats,scope:'instance-runtime',stages:{...stages}});
+const runtimeStatus = () => ({...stats,scope:'instance-history',historyAvailable:!activityError,stages:{...stages}});
 function noteStage(reason) {
   stats.lastReason = reason;
+  saveActivity();
   if (reason === 'incremental' || reason === 'prewarm') stages[reason]++;
 }
 function preparedReason(result, wireName, namespace) {
@@ -33,7 +34,11 @@ const historyBySession = new Map();
 const cindyUsageBySession = new Map();
 const companionStatusSessions = new Set();
 const loadingCompanionStatus = new Set();
+const statusRefreshTimers = new Map();
 const activeTurns = new Map();
+const receiptCandidates = new Map();
+const latestPayloads = new Map();
+const listeningSince = Date.now();
 const recentSessions = new Map();
 const recentEvents = [];
 const reportedUsage = {};
@@ -42,26 +47,6 @@ const hitRate = new Intl.NumberFormat('en', { maximumFractionDigits: 1 });
 const isCount = value => Number.isFinite(value) && value >= 0;
 let statusConsumers;
 let statusLocale = 'en';
-let modelCatalog;
-
-async function readModelWindow(route) {
-  if (!route?.agentKind || !route.model) return;
-  if (!modelCatalog || Date.now() >= modelCatalog.expires) {
-    modelCatalog = {
-      expires: Date.now() + 60000,
-      models: fetch('/agent-models')
-        .then(response => response.json())
-        .then(reply => Array.isArray(reply.models) ? reply.models : [])
-        .catch(() => []),
-    };
-  }
-  const agent = kind => kind === 'claude-code' ? 'cc' : kind;
-  const matches = (await modelCatalog.models).filter(model =>
-    model.id === route.model && agent(model.agent) === agent(route.agentKind) &&
-    (!route.providerId || model.providerId === route.providerId));
-  if (matches.length === 1 && Number.isSafeInteger(matches[0].contextWindow) && matches[0].contextWindow > 0)
-    return matches[0].contextWindow;
-}
 
 function usageDetails(context, recorded) {
   if (!context && !recorded) return;
@@ -80,29 +65,57 @@ function usageDetails(context, recorded) {
   };
 }
 
+function routeChanged(previous, next) {
+  return ['model', 'providerId', 'agentKind', 'agentDeviceId'].some(key =>
+    previous?.[key] && next?.[key] && previous[key] !== next[key]);
+}
+
+function currentReply(context, recorded) {
+  const reply = recorded?.current;
+  if (!reply || (context?.model && context.model !== reply.model) || routeChanged(context, reply)) return;
+  if (reply.at >= (context?.requestAt ?? context?.turnStarted ?? 0)) return reply;
+}
+
 function turnDetails(context, recorded) {
+  if (recorded?.preparing) return;
   // A completed turn can reach the plugin before Cindy persists its reply.
-  return usageDetails(context, context?.usage?.length ? undefined : recorded?.current?.counts);
+  return usageDetails(context?.requestAt === undefined ? undefined : context,
+    context?.usage?.length ? undefined : currentReply(context, recorded)?.counts);
 }
 
 function contextDetails(context, recorded) {
-  if (!context && !recorded?.latest) return;
-  const { window, modelWindow, processingMs, model } = context ?? {};
-  const latest = !model || model === recorded?.latest?.model ? recorded?.latest : undefined;
-  const limit = window?.windowLimit > 0 ? window.windowLimit : modelWindow ?? (latest && recorded.modelWindow);
+  if (recorded?.preparing) return;
+  const { window, processingMs } = context ?? {};
+  const latest = currentReply(context, recorded);
   // Repeated sends count the prompt multiple times in turn usage. Only a
   // verified single model request can estimate occupied context this way.
-  const used = window?.windowTokens ?? (latest?.singleRequest ? usageDetails(undefined, latest.counts).total : undefined);
+  const estimated = context?.estimatedWindow;
+  // Only the same Bili snapshot can attest to both usage and capacity.
+  const limit = Number.isSafeInteger(window?.windowLimit) && window.windowLimit > 0 ? window.windowLimit : undefined;
+  const used = window?.windowTokens ?? estimated ?? (latest?.singleRequest ? usageDetails(undefined, latest.counts).total : undefined);
+  if (![limit, used, processingMs].some(isCount)) return;
   return {
     limit,
     used,
     percent: limit > 0 && isCount(used) ? Math.min(100, Math.round(100 * used / limit)) : undefined,
-    source: window ? 'bili' : isCount(used) ? 'last-request' : undefined,
+    source: window ? 'bili' : isCount(estimated) ? 'request-input' : isCount(used) ? 'last-request' : undefined,
     processingMs,
     compressed: window?.compressedTokens,
     folds: window?.foldCount,
     recentFolds: window?.recentFolds,
   };
+}
+
+function compressionDetails(sessionId) {
+  if (cindyUsageBySession.get(sessionId)?.preparing) return { state: 'waiting', reason: 'waiting-for-payload' };
+  const context = contextBySession.get(sessionId);
+  if (context?.compressionReason) return { state: 'unavailable', reason: context.compressionReason };
+  const view = views.get(sessionId);
+  if (context?.requestAt !== undefined) {
+    return view && Date.now() - view.created <= 60000 ? { state: 'available' }
+      : { state: 'unavailable', reason: 'no-fresh-view' };
+  }
+  return { state: 'waiting', reason: 'waiting-for-payload' };
 }
 
 function showHistory(history) {
@@ -127,11 +140,11 @@ async function readChatUsagePage(sessionId, args) {
 }
 
 function historyFailure(state, error) {
-  state.historyStatus = error?.code === 'PERMISSION_DENIED' ? 'denied' : 'unavailable';
+  state.historyStatus = ['PERMISSION_DENIED', 'HISTORY_SCOPE_DENIED'].includes(error?.code) ? 'denied' : 'unavailable';
   state.historyExpires = undefined;
+  state.current = undefined;
   if (state.historyStatus === 'denied') {
     state.revision = (state.revision ?? 0) + 1;
-    state.current = undefined;
     state.latest = undefined;
     state.history = undefined;
   }
@@ -142,14 +155,26 @@ function readRecordedUsage(message, sessionId) {
   const meta = message.agentMeta;
   const usage = meta?.turnUsageDetails;
   if (!usage || meta.failedSamplingAttempt || meta.samplingAttemptPending) return;
-  const counts = { input: usage.inputTokens, output: usage.outputTokens, cached: usage.cacheReadTokens, created: usage.cacheCreateTokens };
+  const count = n => Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+  const counts = { input: count(usage.inputTokens), output: count(usage.outputTokens),
+    cached: count(usage.cacheReadTokens), created: count(usage.cacheCreateTokens ?? usage.cacheCreationTokens) };
   if (!Object.values(counts).some(value => isCount(value) && value > 0)) return;
   const id = message.clientId ?? message.id;
   if (typeof id !== 'string' || !id) return;
   return {
     id, at: Date.parse(message.createdAt), counts, model: usage.model, providerId: usage.providerId,
-    replyTo: meta.replyToClientId, singleRequest: (usage.steps ?? usage.trace?.requests) === 1,
+    costUsd: isCount(meta.turnCostUsd) ? meta.turnCostUsd : undefined,
+    replyTo: meta.replyToClientId, singleRequest: (usage.trace?.requests ?? usage.steps) === 1 &&
+      (usage.steps == null || usage.steps === 1) && (usage.perModelTokens?.length ?? 1) === 1,
   };
+}
+
+function latestReply(messages, sessionId, user) {
+  // A newer reply can already exist before Cindy saves its usage.
+  const reply = messages.find(message => message.sessionId === sessionId && message.role === 'assistant' &&
+    (!user?.clientId || !message.agentMeta?.replyToClientId || message.agentMeta.replyToClientId === user.clientId));
+  if (reply?.agentMeta?.turnCompleted === false || reply?.agentMeta?.endReason === 'aborted') return;
+  return reply && readRecordedUsage(reply, sessionId);
 }
 
 function cindyUsage(sessionId) {
@@ -162,45 +187,170 @@ function cindyUsage(sessionId) {
   return state;
 }
 
-async function refreshCindyUsage(sessionId) {
+// A queued send may have selected a new route long before a user message is
+// saved. Keep only the queue state and route timestamp from the bound chat.
+async function readPreparation(sessionId) {
+  if (!cindy.host?.capabilities) return;
+  const caps = await cindy.host.capabilities();
+  if (!caps?.ok || !caps.hostTools?.some(service => service.group === 'history' &&
+      service.server === 'cindy_helper' && service.available && service.tools?.includes('get_task_digest'))) return;
+  const reply = await cindy.host.call('cindy_helper', 'get_task_digest', { session_id: sessionId });
+  if (reply.isError) return;
+  const digest = reply.structuredContent ?? JSON.parse(reply.content?.find(block => block.type === 'text')?.text ?? 'null');
+  if (!digest?.ok || digest.session_id !== sessionId) return;
+  return {
+    queued: digest.queued_count > 0 || digest.phase === 'provisioning',
+    switchedAt: Date.parse(digest.last_route_change?.at),
+  };
+}
+
+async function refreshCindyUsage(sessionId, { force = false } = {}) {
   if (!cindy.host?.call) return;
   const state = cindyUsage(sessionId);
-  if (state.read) return state.read;
-  if (Date.now() - (state.checked ?? 0) < 2500) return state;
+  if (!force && state.read && state.readRevision === state.revision) return state.read;
+  if (!force && Date.now() - (state.checked ?? 0) < 2500) return state;
   state.checked = Date.now();
   const revision = state.revision;
-  state.read = (async () => {
+  state.readRevision = revision;
+  const read = (async () => {
     // The host returns complete message records. Retain only usage and
     // identifiers, and leave the paginated read to the history popover.
-    const page = await readChatUsagePage(sessionId, { roles: ['user', 'assistant'], limit: 8 });
-    if (state.revision !== revision) return state;
+    const previous = contextBySession.get(sessionId);
+    const [page, preparation] = await Promise.all([
+      readChatUsagePage(sessionId, { roles: ['user', 'assistant'], limit: 8 }),
+      readPreparation(sessionId).catch(() => undefined),
+    ]);
+    if (state.read !== read || state.revision !== revision || state !== cindyUsageBySession.get(sessionId)) return state;
     state.historyStatus = undefined;
-    const latest = page.messages.map(message => readRecordedUsage(message, sessionId)).find(Boolean);
     const user = page.messages.find(message => message.role === 'user' && message.sessionId === sessionId);
+    const latest = latestReply(page.messages, sessionId, user);
     const snapshot = JSON.stringify([latest?.id, latest?.counts]);
     if (state.snapshot !== snapshot) {
       state.snapshot = snapshot;
       state.history = undefined;
       state.historyExpires = undefined;
     }
-    state.latest = latest;
-    state.current = !activeTurns.has(sessionId) && latest && (!user || (latest.replyTo && user.clientId
-      ? latest.replyTo === user.clientId : latest.at >= Date.parse(user.createdAt))) ? latest : undefined;
-    const agentKind = page.sessions?.[sessionId]?.agentKind;
-    const lookupKey = JSON.stringify([agentKind, latest?.model, latest?.providerId]);
-    if (state.windowKey !== lookupKey || (!state.modelWindow && Date.now() - (state.windowChecked ?? 0) >= 60000)) {
-      state.windowKey = lookupKey;
-      state.windowChecked = Date.now();
-      state.modelWindow = latest ? await readModelWindow({ agentKind, model: latest.model, providerId: latest.providerId }) : undefined;
+    const context = contextBySession.get(sessionId);
+    const userAt = Date.parse(user?.createdAt);
+    const payload = latestPayloads.get(sessionId);
+    const latestMeasurement = Math.max(context?.requestAt ?? 0, context?.turnStarted ?? 0, latest?.at || 0);
+    const preparing = preparation?.queued || preparation?.switchedAt > latestMeasurement;
+    state.preparing = context === previous && !activeTurns.has(sessionId) && preparing;
+    // A delayed reply may be newer than turn-start but answer an older user.
+    const previousTurn = payload && userAt <= payload.at && payload.at < context?.turnStarted;
+    const answersUser = !user || (latest?.replyTo && user.clientId
+      ? latest.replyTo === user.clientId : latest?.at >= userAt);
+    // Some routes don't emit turn events. A newer saved user turn supersedes
+    // a previous Bili request, even if the model ID stayed the same.
+    const lastActivity = context?.requestAt ?? context?.turnStarted;
+    const afterPayload = !payload || userAt > payload.at;
+    if (afterPayload && userAt > (lastActivity ?? payload?.at)) {
+      // Preserve a boundary even while an aborted turn is being retried.
+      // A page containing only the previous turn must not repopulate it.
+      contextBySession.set(sessionId, { turnStarted: userAt });
+      activeTurns.delete(sessionId);
+      views.delete(sessionId);
+      receiptCandidates.delete(sessionId);
+      latestPayloads.delete(sessionId);
     }
-    publishContext(sessionId);
+    state.latest = latest;
+    state.current = !activeTurns.has(sessionId) && !previousTurn && answersUser ? latest : undefined;
+    const live = contextBySession.get(sessionId);
+    if (!state.preparing && userAt > listeningSince && afterPayload && !live?.compressionReason &&
+        live?.requestAt === undefined && currentReply(live, state)) {
+      rememberContext(sessionId, { ...live, turnStarted: live?.turnStarted ?? userAt, compressionReason: 'no-payload' });
+    } else publishContext(sessionId);
     return state;
   })().catch(error => {
-    if (state.revision === revision || error?.code === 'PERMISSION_DENIED') historyFailure(state, error);
+    if (state.read === read && state.revision === revision) historyFailure(state, error);
     publishContext(sessionId);
     return state;
-  }).finally(() => { state.read = undefined; });
-  return state.read;
+  }).finally(() => {
+    if (state.read === read) state.read = undefined;
+  });
+  state.read = read;
+  return read;
+}
+
+async function collectHistory(sessionId, stillCurrent = () => true) {
+  const history = { turns: 0, cacheTurns: 0, cacheInput: 0, cacheHits: 0, completeTurns: 0, total: 0 };
+  const turns = new Set();
+  const cursors = new Set();
+  let cursor;
+  do {
+    const page = await readChatUsagePage(sessionId, { roles: ['assistant'], limit: 50, ...(cursor ? { cursor } : {}) });
+    if (!stillCurrent()) return;
+    for (const message of page.messages) {
+      const entry = readRecordedUsage(message, sessionId);
+      const key = entry?.replyTo || entry?.id;
+      if (!entry || turns.has(key)) continue;
+      turns.add(key);
+      history.turns++;
+      if (isCount(entry.costUsd)) {
+        history.costUsd = (history.costUsd ?? 0) + entry.costUsd;
+        history.pricedTurns = (history.pricedTurns ?? 0) + 1;
+      }
+      for (const [field, value] of Object.entries(entry.counts)) {
+        if (isCount(value)) history[field] = (history[field] ?? 0) + value;
+      }
+      const { total, hitPct, input, cached, created, output } = usageDetails(undefined, entry.counts);
+      if (isCount(output)) history.outputTurns = (history.outputTurns ?? 0) + 1;
+      if (isCount(hitPct)) {
+        history.cacheTurns++;
+        history.cacheInput += input + cached + (created ?? 0);
+        history.cacheHits += cached;
+        if (created > 0) history.cacheWrites = (history.cacheWrites ?? 0) + created;
+      }
+      if (isCount(total)) {
+        history.completeTurns++;
+        history.total += total;
+      }
+    }
+    cursor = page.nextCursor;
+    if ((page.hasMore && !cursor) || (cursor && (typeof cursor !== 'string' || cursors.has(cursor)))) throw Error('Invalid Cindy history cursor');
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+  return history;
+}
+
+// Rebuild from saved replies, never add these totals to the native ledger.
+// Multiple Bili lineages can correspond to a single Cindy conversation.
+async function measuredOverview() {
+  if (!cindy.host?.call) return;
+  const cfg = await settings();
+  const runtime = await maintenanceRpc('runtime/open', await runtimeParams(cfg));
+  const sessions = new Map(), cursors = new Set();
+  let cursor;
+  do {
+    const result = await cindy.host.call('cindy_helper','list_sessions',{
+      source:'bot', limit:100, ...(cursor ? {cursor} : {}),
+    });
+    const page = result.structuredContent ?? JSON.parse(result.content?.find(x=>x.type==='text')?.text ?? 'null');
+    if (result.isError || !page?.ok || !Array.isArray(page.sessions)) throw Error('Session directory unavailable');
+    const candidates = page.sessions.filter(s=>s.companion?.role==='canonical' && s.companion.id &&
+      typeof s.id === 'string' && !s.id.includes('::')).map(s=>({sessionId:s.id,id:s.companion.id}));
+    if (candidates.length) {
+      const bound = new Set(await maintenanceRpc('runtime/bound-companions',{candidates}));
+      for (const {sessionId,id} of candidates) if (bound.has(sessionId)) sessions.set(sessionId,id);
+    }
+    cursor = page.nextCursor;
+    if ((page.hasMore && !cursor) || (cursor && (typeof cursor !== 'string' || cursors.has(cursor)))) throw Error('Invalid directory cursor');
+    cursors.add(cursor);
+  } while (cursor);
+  const totals = { chats:0, turns:0, cacheTurns:0, cacheInput:0, cacheHits:0, pricedTurns:0, outputTurns:0 };
+  for (const [sessionId,id] of sessions) {
+    const target = await cindy.targets.resolve({session:sessionId}).catch(()=>null);
+    if (target?.kind !== 'bot' || target.id !== id) continue;
+    const history = await collectHistory(sessionId);
+    if (!history.turns) continue;
+    totals.chats++;
+    for (const k of ['turns','cacheTurns','cacheInput','cacheHits','cacheWrites','output','outputTurns','pricedTurns','costUsd']) {
+      if (isCount(history[k])) totals[k] = (totals[k] ?? 0) + history[k];
+    }
+  }
+  const current = await maintenanceRpc('component/status');
+  if (current.runtimeId !== runtime.component.runtimeId) throw Error('Component changed');
+  return totals;
 }
 
 async function readCindyHistory(sessionId, state) {
@@ -212,37 +362,9 @@ async function readCindyHistory(sessionId, state) {
   if (state.historyRead) return state.historyRead;
   const revision = state.revision;
   state.historyRead = (async () => {
-    const history = { turns: 0, cacheTurns: 0, cacheInput: 0, cacheHits: 0, completeTurns: 0, total: 0 };
-    const turns = new Set();
-    const cursors = new Set();
-    let cursor;
-    do {
-      const page = await readChatUsagePage(sessionId, { roles: ['assistant'], limit: 50, ...(cursor ? { cursor } : {}) });
-      if (state.revision !== revision || state.snapshot !== snapshot || state.historyStatus) return;
-      for (const message of page.messages) {
-        const entry = readRecordedUsage(message, sessionId);
-        const key = entry?.replyTo || entry?.id;
-        if (!entry || turns.has(key)) continue;
-        turns.add(key);
-        history.turns++;
-        for (const [field, value] of Object.entries(entry.counts)) {
-          if (isCount(value)) history[field] = (history[field] ?? 0) + value;
-        }
-        const { total, hitPct, input, cached, created } = usageDetails(undefined, entry.counts);
-        if (isCount(hitPct)) {
-          history.cacheTurns++;
-          history.cacheInput += input + cached + (created ?? 0);
-          history.cacheHits += cached;
-        }
-        if (isCount(total)) {
-          history.completeTurns++;
-          history.total += total;
-        }
-      }
-      cursor = page.nextCursor;
-      if (cursor && (typeof cursor !== 'string' || cursors.has(cursor))) throw Error('Invalid Cindy history cursor');
-      if (cursor) cursors.add(cursor);
-    } while (cursor);
+    const current = () => state.revision === revision && state.snapshot === snapshot && !state.historyStatus;
+    const history = await collectHistory(sessionId, current);
+    if (!history || !current()) return;
     state.historyKey = snapshot;
     state.historyExpires = Date.now() + 30000;
     state.history = history;
@@ -272,8 +394,10 @@ async function updateUsageHistory(sessionId, sample) {
 }
 
 function forgetCompanion(sessionId) {
+  receiptCandidates.delete(sessionId);
+  latestPayloads.delete(sessionId);
   if (views.get(sessionId)?.target.kind === 'bot') views.delete(sessionId);
-  companionStatusSessions.delete(sessionId);
+  stopCompanionStatus(sessionId);
   contextBySession.delete(sessionId);
   historyBySession.delete(sessionId);
   cindyUsageBySession.delete(sessionId);
@@ -285,33 +409,55 @@ function usageHistory(sessionId, recorded) {
   return recorded?.history ?? historyBySession.get(sessionId);
 }
 
+function stopCompanionStatus(sessionId) {
+  companionStatusSessions.delete(sessionId);
+  clearTimeout(statusRefreshTimers.get(sessionId));
+  statusRefreshTimers.delete(sessionId);
+}
+
 function loadCompanionStatus(sessionId) {
-  if (companionStatusSessions.has(sessionId) || loadingCompanionStatus.has(sessionId)) return;
+  if (loadingCompanionStatus.has(sessionId) || statusRefreshTimers.has(sessionId)) return;
   loadingCompanionStatus.add(sessionId);
   void cindy.targets.resolve({ session: sessionId }).then(async target => {
     if (target?.kind !== 'bot' || !target.id) return forgetCompanion(sessionId);
     if (!statusConsumers?.has(sessionId)) return;
+    const mounted = companionStatusSessions.has(sessionId);
     companionStatusSessions.add(sessionId);
-    publishContext(sessionId);
+    if (!mounted) publishContext(sessionId);
     const recorded = await refreshCindyUsage(sessionId);
-    if (companionStatusSessions.has(sessionId) && !recorded?.latest &&
+    if (!mounted && companionStatusSessions.has(sessionId) && !recorded?.latest &&
         recorded?.historyStatus !== 'denied' && !historyBySession.has(sessionId)) {
       await updateUsageHistory(sessionId).then(() => publishContext(sessionId)).catch(() => {});
     }
-  }).catch(() => forgetCompanion(sessionId)).finally(() => loadingCompanionStatus.delete(sessionId));
+  }).catch(() => forgetCompanion(sessionId)).finally(() => {
+    loadingCompanionStatus.delete(sessionId);
+    // Hosted Codex may deliver neither turn events nor a payload. Refresh
+    // only while the main chat's status bar is mounted, even with no popover.
+    if (!cindy.host?.call || !companionStatusSessions.has(sessionId) ||
+        cindyUsageBySession.get(sessionId)?.historyStatus === 'denied') return;
+    statusRefreshTimers.set(sessionId, setTimeout(() => {
+      statusRefreshTimers.delete(sessionId);
+      if (statusConsumers?.has(sessionId)) loadCompanionStatus(sessionId);
+    }, 3500));
+  });
 }
 
 function publishContext(sessionId) {
   if (!statusConsumers?.has(sessionId)) return;
   void cindy.ui.updateContribution(contextStatusId, () => {
     const context = contextDetails(contextBySession.get(sessionId), cindyUsageBySession.get(sessionId));
-    if (!context && !companionStatusSessions.has(sessionId)) return { visible: false };
-    const label = statusLocale === 'zh-CN' ? '上下文' : 'Context';
-    const percent = isCount(context?.percent) ? `${context.source === 'last-request' ? '≈' : ''}${context.percent}%` : '—';
-    return { title: `${label} ${percent}`, visible: true };
+    if (!context?.source && !companionStatusSessions.has(sessionId)) return { visible: false };
+    const chinese = statusLocale === 'zh-CN';
+    const label = chinese ? '上下文' : 'Context';
+    const percent = isCount(context?.percent) ? `${context.source === 'bili' ? '' : '≈'}${context.percent}%`
+      : isCount(context?.used) ? `≈${compactTokens.format(context.used)} tok` : '—';
+    const unavailable = compressionDetails(sessionId).reason === 'no-payload'
+      ? (chinese ? ' · 压缩不可用' : ' · Compression unavailable') : '';
+    return { title: `${label} ${percent}${unavailable}`, visible: true };
   }, { sessionId }).catch(() => {});
   void cindy.ui.updateContribution(usageStatusId, () => {
     const recorded = cindyUsageBySession.get(sessionId);
+    if (recorded?.preparing) return { visible: false };
     const usage = turnDetails(contextBySession.get(sessionId), recorded);
     const history = showHistory(usageHistory(sessionId, recorded));
     if (!usage && !history && !recorded?.latest && !recorded?.historyStatus) return { visible: false };
@@ -319,12 +465,12 @@ function publishContext(sessionId) {
     let title = chinese ? 'Token 用量' : 'Token usage';
     if (isCount(usage?.total)) title = compactTokens.format(usage.total) + ' tok';
     else if (isCount(usage?.estimatedInput)) {
-      title = (chinese ? '输入 ≈' : 'Input ≈') + compactTokens.format(usage.estimatedInput) + ' tok';
+      title = (chinese ? '请求输入估算 ≈' : 'Estimated request input ≈') + compactTokens.format(usage.estimatedInput) + ' tok';
     }
     if (isCount(usage?.hitPct)) {
-      title += (chinese ? ' · 缓存命中 ' : ' · Cache hit ') + hitRate.format(usage.hitPct) + '%';
+      title += (chinese ? ' · 缓存命中率 ' : ' · Cache hit rate ') + hitRate.format(usage.hitPct) + '%';
     } else if (!usage && isCount(history?.hitPct)) {
-      title = (chinese ? '累计缓存命中 ' : 'Session cache hit ') + hitRate.format(history.hitPct) + '%';
+      title = (chinese ? '会话累计 · 缓存命中率 ' : 'Session total · Cache hit rate ') + hitRate.format(history.hitPct) + '%';
     }
     return { title, visible: true };
   }, { sessionId }).catch(() => {});
@@ -332,7 +478,7 @@ function publishContext(sessionId) {
 
 function rememberContext(sessionId, context) {
   const hadContext = contextBySession.delete(sessionId);
-  if (context?.window || context?.modelWindow > 0 || isCount(context?.processingMs)) {
+  if (context) {
     contextBySession.set(sessionId, context);
     if (contextBySession.size > 128) {
       const oldest = contextBySession.keys().next().value;
@@ -345,40 +491,124 @@ function rememberContext(sessionId, context) {
   }
 }
 
-function clearTurnMetrics(sessionId) {
+function clearTurnMetrics(sessionId, turnStarted, details) {
   const recorded = cindyUsageBySession.get(sessionId);
   if (recorded) {
     recorded.revision = (recorded.revision ?? 0) + 1;
+    recorded.preparing = false;
     recorded.current = undefined;
     recorded.checked = undefined;
   }
-  const context = contextBySession.get(sessionId);
-  if (!context) return publishContext(sessionId);
-  rememberContext(sessionId, { window: context.window, modelWindow: context.modelWindow, model: context.model });
+  rememberContext(sessionId, { turnStarted, ...details });
 }
 
-function rememberResult(sessionId, target, result, route) {
+function rememberBypass(sessionId, payload, route, reason) {
+  if (latestPayloads.get(sessionId) !== payload) return;
+  clearTurnMetrics(sessionId, payload.at, {
+    model: route?.model, providerId: route?.providerId, compressionReason: reason,
+  });
+}
+
+function rememberResult(sessionId, target, result, route, requestAt, compressionReason, gateway) {
   if (target.kind !== 'bot') return rememberContext(sessionId);
+  const recorded = cindyUsageBySession.get(sessionId);
+  if (recorded) recorded.preparing = false;
   const snapshot = result.context;
   const window = snapshot && [snapshot.windowTokens, snapshot.compressedTokens].every(isCount)
     ? snapshot : undefined;
   const priorMs = activeTurns.has(sessionId) ? contextBySession.get(sessionId)?.processingMs : undefined;
   const processingMs = isCount(result.processingMs) ? (priorMs ?? 0) + result.processingMs : undefined;
-  const catalogWindow = window ? undefined : readModelWindow(route);
-  rememberContext(sessionId, { window, processingMs, inputTokens: result.receipt.inputTokens, catalogWindow, model: route?.model });
-  // Read the catalog after the hook verdict. Late replies belong only to the
-  // matching request and must not overwrite its reported usage or a new model.
-  void catalogWindow?.then(modelWindow => {
-    const displayed = contextBySession.get(sessionId);
-    if (modelWindow && displayed?.catalogWindow === catalogWindow) {
-      rememberContext(sessionId, { ...displayed, modelWindow });
+  // Only a complete, unchanged Responses input measures what was sent.
+  // A transformed request may be much smaller than this pre-fold estimate.
+  const { inputTokens, canPrepareResponses } = result.receipt;
+  const estimatedWindow = !result.request && canPrepareResponses && isCount(inputTokens) ? inputTokens : undefined;
+  rememberContext(sessionId, { window, processingMs, inputTokens, estimatedWindow, gateway, requestAt,
+    turnStarted: activeTurns.get(sessionId)?.startedAt, model: route?.model, providerId: route?.providerId,
+    agentKind: route?.agentKind, agentDeviceId: route?.agentDeviceId, compressionReason });
+}
+
+// Persist diagnostics separately from live views. Never restore a pending
+// compression, active turn, request body, message reference or permission.
+const activityCounts = ['requests','received','transforms','errors'];
+const usageFields = ['inputTokens','outputTokens','cacheReadTokens','cacheCreationTokens'];
+let activityRevision = 0, activityReady, activityWrite, activityTimer;
+let activityDirty = false, activityError = false;
+
+function addCounters(dest, source, fields) {
+  for (const key of fields) {
+    const value = source?.[key];
+    if (Number.isSafeInteger(value) && value >= 0) dest[key] = (dest[key] ?? 0) + value;
+  }
+}
+
+function restoreActivity() {
+  activityReady ??= (async () => {
+    const params = await runtimeParams(await settings());
+    const saved = await maintenanceRpc('runtime/activity',params);
+    if (saved?.schema === 1) {
+      if (!Number.isSafeInteger(saved.revision) || !Array.isArray(saved.sessions) || !Array.isArray(saved.events))
+        throw Error('Invalid activity history');
+      // New hooks can finish before this read returns. Merge that prefix
+      // exactly once and give the new session details precedence.
+      const merged = new Map(saved.sessions.map(session => [session.id,session]));
+      for (const [id,session] of recentSessions) {
+        const older = merged.get(id);
+        merged.delete(id);
+        merged.set(id,{...session, requests:session.requests + (older?.requests ?? 0)});
+      }
+      recentSessions.clear();
+      for (const [id,session] of [...merged].slice(-128)) recentSessions.set(id,session);
+      recentEvents.push(...saved.events.slice(0,100-recentEvents.length));
+      addCounters(stats,saved.counters,activityCounts);
+      addCounters(stages,saved.stages,Object.keys(stages));
+      addCounters(reportedUsage,saved.usage,usageFields);
+      stats.lastReason ??= saved.lastReason;
+      activityRevision = saved.revision;
     }
-  }).catch(() => {});
+    activityError = false;
+    return params;
+  })().catch(() => { activityReady = undefined; activityError = true; });
+  return activityReady;
+}
+
+async function flushActivity() {
+  if (activityWrite) return activityWrite;
+  activityWrite = (async () => {
+    const params = await restoreActivity();
+    if (!params) return;
+    while (activityDirty) {
+      activityDirty = false;
+      const snapshot = {
+        schema:1, revision:activityRevision + 1, lastReason:stats.lastReason,
+        counters:Object.fromEntries(activityCounts.map(key => [key,stats[key]])),
+        stages:{...stages}, usage:{...reportedUsage},
+        sessions:[...recentSessions.values()], events:recentEvents.slice(),
+      };
+      const revision = await maintenanceRpc('runtime/activity',{...params,snapshot});
+      if (revision !== snapshot.revision) throw Error('Activity checkpoint failed');
+      activityRevision = revision;
+      activityError = false;
+    }
+  })().catch(() => {
+    activityDirty = true;
+    activityError = true;
+  }).finally(() => { activityWrite = undefined; });
+  return activityWrite;
+}
+
+function saveActivity() {
+  activityDirty = true;
+  // Never start a worker or wait on disk in the request verdict path.
+  activityTimer ??= setTimeout(() => {
+    activityTimer = undefined;
+    void flushActivity();
+  }, 50);
 }
 
 function recordEvent(event) {
   recentEvents.unshift({ at: Date.now(), ...event });
   if (recentEvents.length > 100) recentEvents.pop();
+  saveActivity();
 }
 
 function recordRequest(sessionId, target, request, result, state) {
@@ -406,19 +636,116 @@ function recordRequest(sessionId, target, request, result, state) {
   recordEvent({ state, sessionId, reason:session.reason, format: session.format, processingMs: session.processingMs });
 }
 
+function selectPrice(snapshot, candidate, latest) {
+  const {model,providerId,agentKind,priority} = candidate;
+  const provider = latest.providerId || providerId;
+  if (!snapshot?.ok || !provider || typeof model !== 'string' || !agentKind) return;
+  const quotes = snapshot.quotes?.find(entry => entry.model === model)?.quotes;
+  if (!Array.isArray(quotes)) return;
+  const matches = quotes.filter(q => q.currency === 'USD' && q.source === 'provider-reference' &&
+    q.providerId?.toLowerCase() === provider.toLowerCase());
+  const agent = agentKind === 'cc' ? 'claude-code' : agentKind;
+  const exact = matches.filter(q => q.agents?.includes(agent));
+  const eligible = exact.length ? exact : matches.filter(q => q.agents?.includes('pi'));
+  if (eligible.length !== 1) return;
+  const tariff = priority ? eligible[0].priority : eligible[0];
+  if (!tariff) return;
+  const {input,cached,created=0} = latest.counts;
+  const total = input + cached + created;
+  const bands = (tariff.inputTokenPriceBands ?? []).filter(b => total >= b.minInputTokens &&
+    (b.maxInputTokens == null || total < b.maxInputTokens));
+  if (bands.length > 1) return;
+  const rate = key => bands[0]?.[key] ?? tariff[key];
+  const price = {input:rate('inputPerMtok'),output:rate('outputPerMtok'),
+    cacheRead:rate('cacheReadPerMtok'),cacheWrite:rate('cacheCreatePerMtok')};
+  if (![price.input,price.cacheRead,price.output].every(isCount) || !price.input ||
+      (created && !isCount(price.cacheWrite))) return;
+  return price;
+}
+
+async function receiptPrice(candidate, latest) {
+  if (!cindy.host?.capabilities) return;
+  const caps = await cindy.host.capabilities();
+  if (!caps?.ok || !caps.features?.['models.publicPrices']) return;
+  const result = await cindy.host.call('model-prices','quote',{models:[candidate.model]});
+  if (result.isError) return;
+  const snapshot = result.structuredContent ?? JSON.parse(result.content?.find(x => x.type === 'text')?.text ?? 'null');
+  return selectPrice(snapshot,candidate,latest);
+}
+
+// Usage is reported by turn. Only a fresh single-request reply with a
+// matching user message, model, target and prepared view can enter Bili.
+async function settleReply(candidate, eventCounts) {
+  const { sessionId, target, model, requestId, at } = candidate;
+  const current = () => receiptCandidates.get(sessionId) === candidate && !maintenance.active && Date.now()-at < 300000;
+  if (!current()) return;
+  const resolved = await cindy.targets.resolve({session:sessionId});
+  if (!current() || resolved?.kind !== target.kind || resolved.id !== target.id) return;
+  const page = await readChatUsagePage(sessionId, {roles:['user','assistant'],limit:8});
+  if (!current()) return;
+  const user = page.messages.find(m => m.role === 'user' && m.sessionId === sessionId);
+  const latest = latestReply(page.messages, sessionId, user);
+  if (!latest || !(latest.at >= at) || !user?.clientId || latest.replyTo !== user.clientId) return;
+  if (!(Date.parse(user.createdAt) <= at) || !latest.singleRequest || latest.model !== model || routeChanged(candidate, latest)) return;
+  const counts = latest.counts;
+  if (eventCounts && Object.keys(counts).some(k => isCount(eventCounts[k]) && eventCounts[k] !== (counts[k] ?? 0))) return;
+  if (![counts.input,counts.cached,counts.output].every(isCount)) return;
+  // Resolve optional reference rates outside the hook. A slow or missing
+  // quote must not prevent the token receipt from reaching the ledger.
+  const price = await Promise.race([receiptPrice(candidate,latest).catch(()=>undefined),
+    new Promise(resolve=>setTimeout(resolve,1500))]);
+  if (!current()) return;
+  receiptCandidates.delete(sessionId);
+  await rpc('runtime/settle-usage',{sessionId,requestId,messageId:latest.id,counts,price});
+}
+
+function checkReceipt(candidate, counts) {
+  // A saved reply may arrive shortly after the turn-end event. The next
+  // payload invalidates this check even if its own hook is bypassed.
+  if (!candidate || !cindy.host?.call) return;
+  const check = async attempt => {
+    try { await settleReply(candidate,counts); }
+    catch { if (receiptCandidates.get(candidate.sessionId) === candidate) receiptCandidates.delete(candidate.sessionId); }
+    if (receiptCandidates.get(candidate.sessionId) !== candidate) return;
+    const delays = counts ? [500,2000] : [8000,16000,32000];
+    if (attempt < delays.length) setTimeout(() => void check(attempt+1),delays[attempt]);
+    else receiptCandidates.delete(candidate.sessionId);
+  };
+  return check(0);
+}
+
+async function refreshCompletedTurn(sessionId) {
+  // On routes without payloads, the saved reply can arrive after turn-end.
+  // Retry once while the same turn is still on screen.
+  if (!cindy.host?.call) return;
+  const state = cindyUsage(sessionId);
+  const revision = state.revision;
+  await refreshCindyUsage(sessionId);
+  if (revision !== state.revision || state.historyStatus || currentReply(contextBySession.get(sessionId), state)) return;
+  setTimeout(() => {
+    if (state !== cindyUsageBySession.get(sessionId) || revision !== state.revision ||
+        !companionStatusSessions.has(sessionId) || state.historyStatus || activeTurns.has(sessionId)) return;
+    state.checked = undefined;
+    void refreshCindyUsage(sessionId);
+  }, 500);
+}
+
 function handleTurn(msg) {
   if (msg.dropped) {
     views.clear();
     activeTurns.clear();
-    for (const id of [...contextBySession.keys()]) clearTurnMetrics(id);
+    receiptCandidates.clear();
+    for (const id of new Set([...contextBySession.keys(), ...cindyUsageBySession.keys()])) clearTurnMetrics(id, Date.now());
   }
-  const { sessionId, usage } = msg.data ?? {};
+  const { sessionId, usage, model } = msg.data ?? {};
   if (!sessionId) return;
   if (msg.name === 'did-turn-start') {
     activeTurns.delete(sessionId);
-    activeTurns.set(sessionId, {});
+    receiptCandidates.delete(sessionId);
+    const startedAt = Date.now();
+    activeTurns.set(sessionId, {requests:0, startedAt});
     if (activeTurns.size > 128) activeTurns.delete(activeTurns.keys().next().value);
-    clearTurnMetrics(sessionId);
+    clearTurnMetrics(sessionId, startedAt, { model });
     return;
   }
   const turn = activeTurns.get(sessionId);
@@ -431,11 +758,25 @@ function handleTurn(msg) {
     recorded.historyExpires = undefined;
   }
   if (!turn?.kind) {
-    if (companionStatusSessions.has(sessionId)) void refreshCindyUsage(sessionId);
+    if (msg.data?.endReason && msg.data.endReason !== 'completed') receiptCandidates.delete(sessionId);
+    if (routeChanged(contextBySession.get(sessionId), { model })) {
+      views.delete(sessionId);
+      receiptCandidates.delete(sessionId);
+      clearTurnMetrics(sessionId, turn?.startedAt ?? Date.now(), { model });
+    }
+    if (turn?.requests === 0 && msg.data?.endReason === 'completed' && usageFields.some(field => usage?.[field] > 0)) {
+      views.delete(sessionId);
+      rememberContext(sessionId, { turnStarted: turn.startedAt, model: model ?? contextBySession.get(sessionId)?.model,
+        compressionReason: 'no-payload' });
+    }
+    if (companionStatusSessions.has(sessionId)) {
+      if (turn && msg.data?.endReason === 'completed') void refreshCompletedTurn(sessionId);
+      else void refreshCindyUsage(sessionId);
+    }
     return;
   }
   // Keep the host's separate uncached, cache-read, and cache-write counts.
-  const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreationTokens'];
+  const fields = usageFields;
   const entries = fields.flatMap((field, index) => isCount(usage?.[field]) ? [[index, usage[field]]] : []);
   const session = recentSessions.get(sessionId);
   if (entries.length) {
@@ -446,15 +787,17 @@ function handleTurn(msg) {
       reportedUsage[field] = (reportedUsage[field] ?? 0) + value;
     }
     if (session) session.usage = sample;
+    saveActivity();
   }
   const context = contextBySession.get(sessionId);
   if (isCount(context?.processingMs)) rememberContext(sessionId, { ...context, usage: entries });
-  if (turn.kind === 'bot' && entries.length) {
-    const usage = usageDetails({ usage: entries });
-    const { input, output, cached, created } = usage;
-    return updateUsageHistory(sessionId, { input, output, cached, created })
-      .then(() => publishContext(sessionId)).catch(() => {});
-  }
+  const { input, output, cached, created } = usageDetails({usage:entries});
+  const counts = { input, output, cached, created };
+  if (turn.requests !== 1 || msg.data.endReason !== 'completed') receiptCandidates.delete(sessionId);
+  const settle = checkReceipt(receiptCandidates.get(sessionId), counts);
+  const save = turn.kind === 'bot' && entries.length
+    ? updateUsageHistory(sessionId, counts).then(() => publishContext(sessionId)).catch(() => {}) : undefined;
+  return Promise.all([save,settle]);
 }
 
 function clearContext() {
@@ -467,7 +810,7 @@ function syncStatusConsumers(consumers = []) {
     [contextStatusId, usageStatusId].includes(item.id) && item.sessionId)
     .map(item => item.sessionId));
   for (const sessionId of companionStatusSessions) {
-    if (!statusConsumers.has(sessionId)) companionStatusSessions.delete(sessionId);
+    if (!statusConsumers.has(sessionId)) stopCompanionStatus(sessionId);
   }
   for (const sessionId of statusConsumers) {
     publishContext(sessionId);
@@ -540,12 +883,95 @@ function claudeDeferredBinding(request, route) {
   const names = inventory?.text.split('</system-reminder>', 1)[0].split('\n');
   return names?.includes('mcp__cindy__ghost_call') ? 'mcp__cindy__ghost_call' : undefined;
 }
-function responsesBinding(request, route) {
-  if (!Array.isArray(request.tools)) return;
+function codexBinding(tools, input, diagnostic) {
+  // Only counts and fixed result codes leave this function in diagnostics.
+  const catalogs = [tools];
+  diagnostic.match = 'invalid';
+  for (const item of input) {
+    if (item?.type !== 'additional_tools' || item.role !== 'developer') continue;
+    if (!Array.isArray(item.tools)) return;
+    catalogs.push(item.tools);
+  }
+  diagnostic.catalogs = catalogs.length - 1;
+  diagnostic.topLevelTools = tools.length;
+  diagnostic.groups = 0;
+  diagnostic.execs = 0;
+  diagnostic.waits = 0;
+  let selected, signature, execContract;
+  let refreshed = false;
+  for (const [index, catalog] of catalogs.entries()) {
+    const groups = [{tools:catalog}];
+    for (const tool of catalog) {
+      if (tool?.type !== 'namespace' || tool.name !== 'functions') continue;
+      if (tool.namespace || !Array.isArray(tool.tools)) return;
+      groups.push({tools:tool.tools, namespace:'functions'});
+    }
+    const candidates = groups.filter(group => group.tools.some(t => t?.name === 'exec' || t?.name === 'wait'));
+    if (!candidates.length) continue;
+    diagnostic.groups += candidates.length;
+    for (const candidate of candidates) {
+      diagnostic.execs += candidate.tools.filter(t => t?.name === 'exec').length;
+      diagnostic.waits += candidate.tools.filter(t => t?.name === 'wait').length;
+    }
+    if (candidates.length !== 1) return;
+    const group = candidates[0];
+    const pair = group.tools.filter(t => t?.name === 'exec' || t?.name === 'wait');
+    // A hosted round trip can append a developer delta with just the
+    // updated functions.exec description. It cannot establish a binding.
+    if (pair.length === 1 && pair[0].name === 'exec' && diagnostic.source === 'developer' &&
+        selected?.namespace === 'functions' && group.namespace === 'functions' && !selected.custom) {
+      if (execSignature(pair[0]) !== execContract) {
+        diagnostic.match = 'conflict';
+        return;
+      }
+      refreshed = true;
+      continue;
+    }
+    const binding = codexPair(group);
+    if (!binding) return;
+    // Complete replays must be identical. Never merge partial pairs or
+    // mix a top-level declaration with a developer catalog.
+    const contract = JSON.stringify([group.namespace, pair]);
+    if (selected && (diagnostic.source === 'top-level' || contract !== signature)) {
+      diagnostic.match = 'conflict';
+      return;
+    }
+    selected = binding;
+    signature = contract;
+    execContract = execSignature(pair.find(tool => tool.name === 'exec'));
+    diagnostic.source = index === 0 ? 'top-level' : 'developer';
+    diagnostic.namespaced = !!group.namespace;
+    diagnostic.custom = !!binding.custom;
+  }
+  if (refreshed) diagnostic.match = 'exec-refresh';
+  else diagnostic.match = !selected ? 'absent' : diagnostic.groups > 1 ? 'repeated' : 'unique';
+  return selected;
+}
+
+function execSignature(tool) {
+  const { description, ...contract } = tool;
+  return JSON.stringify(contract);
+}
+
+function codexPair(group) {
+  const execs = group.tools.filter(t => t?.name === 'exec');
+  const waits = group.tools.filter(t => t?.name === 'wait');
+  const exec = execs[0], wait = waits[0];
+  if (execs.length !== 1 || waits.length !== 1 || wait.type !== 'function' || exec.namespace || wait.namespace) return;
+  const binding = { name:'exec', namespace:group.namespace };
+  if (exec.type === 'function' && exec.parameters?.properties?.input?.type === 'string') return binding;
+  if (exec.type === 'custom' && exec.format?.type === 'grammar' && exec.format.syntax === 'lark' &&
+      typeof exec.format.definition === 'string' && exec.format.definition.includes('pragma_source') &&
+      exec.format.definition.includes('@exec:') && wait.parameters?.properties?.cell_id?.type === 'string')
+    return { ...binding, custom:true };
+}
+function responsesBinding(request, route, diagnostic) {
+  const tools = request.tools ?? [];
+  if (!Array.isArray(tools)) return;
   const isGateway = tool => tool?.type === 'function' &&
     tool.parameters?.properties?.ghost_id && tool.parameters?.properties?.tool;
   const gateways = [];
-  for (const tool of request.tools) {
+  for (const tool of tools) {
     if (isGateway(tool) && cindyGatewayName.test(tool.name ?? '')) {
       gateways.push({ name: tool.name });
     }
@@ -558,22 +984,10 @@ function responsesBinding(request, route) {
   }
   if (gateways.length === 1) return gateways[0];
   if (!gateways.length) {
-    const functions = request.tools.filter(tool => tool?.type === 'function');
+    const functions = tools.filter(tool => tool?.type === 'function');
     const pi = piBinding(functions, tool => tool?.parameters);
     if (pi) return { name: pi.name };
-    if (route?.agentKind === 'codex') {
-      const execs = request.tools.filter(tool => tool?.name === 'exec');
-      const waits = request.tools.filter(tool => tool?.name === 'wait');
-      const exec = execs[0], wait = waits[0];
-      if (execs.length === 1 && waits.length === 1 && wait.type === 'function' && !exec.namespace && !wait.namespace) {
-        if (exec.type === 'function' && exec.parameters?.properties?.input?.type === 'string') return { name: 'exec' };
-        // Codex code mode also exposes a raw JS tool with a Lark grammar.
-        if (exec.type === 'custom' && exec.format?.type === 'grammar' && exec.format.syntax === 'lark' &&
-            typeof exec.format.definition === 'string' && exec.format.definition.includes('pragma_source') &&
-            exec.format.definition.includes('@exec:') && wait.parameters?.properties?.cell_id?.type === 'string')
-          return { name:'exec', custom:true };
-      }
-    }
+    if (route?.agentKind === 'codex') return codexBinding(tools, request.input, diagnostic);
     if (route?.agentKind !== 'acp' || !/^(?:_root__|_ns__local__)grok-acp:grok$/.test(route.harnessId)) return;
     const search = functions.filter(tool => tool.name === 'search_tool');
     const use = functions.filter(tool => tool.name === 'use_tool');
@@ -620,9 +1034,37 @@ async function rpc(method,params){
   const reply=await cindy.node.request({method,params,timeoutMs:1000});
   if(!reply.ok)throw Error('Native worker unavailable');return reply.result;
 }
-async function handle(msg){
+async function handle(msg, payload){
   if(msg.type==='tool-call'){
-    if(msg.tool==='status')return answer(msg,runtimeStatus());
+    if (msg.tool === 'status') {
+      const sessionId = msg.args?.session_context?.session_id;
+      await flushActivity();
+      const target = sessionId
+        ? await cindy.targets.resolve({session:sessionId}).catch(() => undefined) : undefined;
+      const status = runtimeStatus();
+      if (target?.kind === 'bot' && target.id) {
+        // A hosted retry can start inside the popover cache interval. Verify
+        // a cached measurement against this session before returning it.
+        const prior = contextBySession.get(sessionId);
+        const recorded = cindyUsageBySession.get(sessionId);
+        if (prior?.requestAt !== undefined || recorded?.current || (prior?.compressionReason === 'no-payload' && recorded?.latest)) {
+          await refreshCindyUsage(sessionId, { force: true });
+        }
+        const live = contextBySession.get(sessionId);
+        const refreshed = cindyUsageBySession.get(sessionId);
+        const context = contextDetails(live, refreshed);
+        const expired = live?.requestAt !== undefined && Date.now() - live.requestAt > 60000;
+        if (context?.source && !expired && (!refreshed?.historyStatus || activeTurns.has(sessionId))) {
+          status.currentContext = context;
+        }
+        if (live?.gateway && !expired && !refreshed?.preparing) status.currentGateway = live.gateway;
+        status.currentCompression = compressionDetails(sessionId);
+      } else if (sessionId && (views.get(sessionId)?.target.kind === 'bot' || cindyUsageBySession.has(sessionId) ||
+          contextBySession.get(sessionId)?.requestAt !== undefined)) {
+        forgetCompanion(sessionId);
+      }
+      return answer(msg,status);
+    }
     if (msg.tool === 'read_turn_usage') {
       // Cindy supplies this session context for the bound App view.
       const sessionId = msg.args?.session_context?.session_id;
@@ -642,20 +1084,27 @@ async function handle(msg){
       if (recorded !== cindyUsageBySession.get(sessionId)) return empty();
       const context = contextBySession.get(sessionId);
       const details = { turn: turnDetails(context, recorded), context: contextDetails(context, recorded),
-        history: showHistory(usageHistory(sessionId, recorded)), historyStatus: recorded?.historyStatus };
+        history: showHistory(usageHistory(sessionId, recorded)), historyStatus: recorded?.historyStatus,
+        compression: msg.args?.view === 'context' ? compressionDetails(sessionId) : undefined };
       return answer(msg, { content: [{ type: 'text', text: JSON.stringify(details) }] });
     }
-    const view=views.get(msg.args?.session_context?.session_id);
-    if(msg.tool!=='compress'||!view||Date.now()-view.created>60000||typeof msg.args?.content!=='string'||msg.args.content.length>128000)
+    const sessionId = msg.args?.session_context?.session_id;
+    const view = views.get(sessionId);
+    if (msg.tool !== 'compress' || !view || Date.now() - view.created > 60000 ||
+        (view.target.kind === 'bot' && compressionDetails(sessionId).state !== 'available') ||
+        typeof msg.args?.content !== 'string' || msg.args.content.length > 128000)
       return answer(msg,{status:'unavailable',applied:false,message:'No fresh authorized Bili view for this conversation. Continue normally.'});
     stages.submitted++;
+    saveActivity();
     view.pending={content:msg.args.content,binding:view.binding,count:view.count};
     return answer(msg,{status:'pending',applied:false,message:'Queued only. The next freshly authorized unchanged-history request commits native compression. Continue normally; do not repeat this call.'});
   }
   if (msg.type !== 'event') return;
   if(msg.name!=='will-model-request'||!msg.hookId)return;
   const {sessionId, request} = msg.data;
+  const started = Date.now();
   let submitted = false;
+  let bypassReason;
   let target, timer;
   // Bound host and worker waits as well as the upload loop. Late replies
   // cannot resume this request after its allow verdict.
@@ -671,16 +1120,19 @@ async function handle(msg){
     // With no defaultOn, Cindy dispatches payloads only for a task selection
     // or a companion grant. Resolve the storage boundary for this session.
     target=await wait(cindy.targets.resolve({session:sessionId}));
+    if (Date.now()+40 >= msg.deadline) throw Error('Deadline');
     if(!target?.id||(target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId))) { noteStage('target'); return allow(msg.hookId); }
     const serialized = msg.data.retained?.length ? undefined : JSON.stringify(request);
     if(!serialized || serialized.length>950000){
-      noteStage(msg.data.retained?.length ? 'retained' : 'oversized');
+      bypassReason = msg.data.retained?.length ? 'retained' : 'oversized';
+      noteStage(bypassReason);
       stats.state='oversized';
       recordRequest(sessionId, target, request, undefined, stats.state);
       return allow(msg.hookId);
     }
     const cfg=await wait(settings());
     const params=await wait(runtimeParams(cfg));
+    if (Date.now()+40 >= msg.deadline) throw Error('Deadline');
     const runtime=await wait(rpc('runtime/open',params));
     const generation=runtime.component?.componentId+':'+runtime.component?.generation+':'+runtime.component?.runtimeId;
     if(runtimeGeneration!==generation){views.clear();clearContext();runtimeGeneration=generation;}
@@ -690,7 +1142,9 @@ async function handle(msg){
     const google = Array.isArray(request.contents);
     const format=google?'google':Array.isArray(request.input)?'responses':chatGateway?'openai':'anthropic';
     const history=google?request.contents:format==='responses'?request.input:request.messages;
-    const responseGateway=format==='responses'?responsesBinding(request,route):undefined;
+    const diagnostic = format === 'responses' && route?.agentKind === 'codex' ? {} : undefined;
+    const responseGateway=format==='responses'?responsesBinding(request,route,diagnostic):undefined;
+    if (diagnostic && !diagnostic.match) diagnostic.match = responseGateway ? 'direct' : 'invalid';
     const googleSdk = google && route?.agentKind === 'pi' && request.tools === undefined && Array.isArray(request.config?.tools);
     const googleGateway=google?googleBinding(googleSdk?request.config.tools:request.tools,route):undefined;
     const anthropicGateway=format==='anthropic'&&Array.isArray(history)&&request.max_tokens?binding(request):undefined;
@@ -701,7 +1155,7 @@ async function handle(msg){
     const googleSchema=googleGateway?.parametersJsonSchema??googleGateway?.parameters;
     const wireToolSummary=googleSchema?.required?.includes('toolSummary')===true;
     const prior=views.get(sessionId);
-    const match = prior?.target.kind === target.kind && prior.target.id === target.id;
+    const match = prior?.target.kind === target.kind && prior.target.id === target.id && !routeChanged(prior.route, route);
     const pending = wireName && match && prior.format === format && Date.now()-prior.created < 60000
       ? prior.pending : undefined;
     if (wireName || !match) views.delete(sessionId);
@@ -717,7 +1171,8 @@ async function handle(msg){
     }
     if(Date.now()+40>=msg.deadline)throw Error('Deadline');
     const result=await wait(rpc('bridge/prepare',{id}));
-    noteStage(preparedReason(result, wireName, params.namespace));
+    const reason = preparedReason(result, wireName, params.namespace);
+    noteStage(reason);
     stats.nudgeOutcome = result.nudgeOutcome;
     stats.growthThreshold = result.growthThreshold;
     stats.received++;stats.format=result.receipt.format;stats.messageCount=result.receipt.messageCount;
@@ -735,19 +1190,33 @@ async function handle(msg){
     submitted = true;
     void Promise.resolve(verdict).then(
       () => {
+        recordRequest(sessionId, target, request, result, result.state);
+        if (latestPayloads.get(sessionId) !== payload) return;
         if (result.request && result.nativeSessionId) {
           for (const [key,view] of views) if (Date.now()-view.created >= 60000) views.delete(key);
-          views.set(sessionId,{target:{kind:target.kind,id:target.id},format,created:Date.now(),
+          views.set(sessionId,{target:{kind:target.kind,id:target.id},format,created:Date.now(),route,
             binding:result.nativeSessionId,count:history.length});
         }
-        recordRequest(sessionId, target, request, result, result.state);
-        rememberResult(sessionId, target, result, msg.data.route);
+        if (result.request && result.usageRequestId && cindy.host?.call) {
+          const candidate = {sessionId,target,model:request.model,requestId:result.usageRequestId,at:started,
+            agentKind:route?.agentKind,providerId:route?.providerId,
+            priority:request.service_tier === 'priority' || Boolean(route?.fastMode)};
+          receiptCandidates.set(sessionId,candidate);
+          if (receiptCandidates.size>128) receiptCandidates.delete(receiptCandidates.keys().next().value);
+          // Some companion routes omit lifecycle events. Still require
+          // explicit single-request proof from the persisted turn.
+          if (!activeTurns.has(sessionId)) {
+            setTimeout(() => void checkReceipt(candidate), 8000);
+          }
+        }
+        rememberResult(sessionId, target, result, route, started, result.request ? undefined : reason, diagnostic);
       },
-      () => rememberContext(sessionId),
+      () => rememberBypass(sessionId, payload, route, 'failed'),
     );
     return verdict;
   }catch(error){
-    noteStage(error?.message === 'Deadline' ? 'deadline' : 'failed');
+    bypassReason = error?.message === 'Deadline' ? 'deadline' : 'failed';
+    noteStage(bypassReason);
     stats.errors++;
     stats.state='bypassed';
     if (target) recordRequest(sessionId, target, request, undefined, stats.state);
@@ -755,9 +1224,10 @@ async function handle(msg){
   }
   finally {
     clearTimeout(timer);
-    if (!submitted) {
+    if (!submitted && latestPayloads.get(sessionId) === payload) {
       views.delete(sessionId);
       if (!target?.id) forgetCompanion(sessionId);
+      else if (target.kind === 'bot' && bypassReason) rememberBypass(sessionId, payload, msg.data.route, bypassReason);
       else rememberContext(sessionId);
     }
   }
@@ -772,33 +1242,46 @@ cindy.onHostMessage(msg=>{
     return;
   }
   if (msg.type === 'event' && msg.name === 'will-model-request' && msg.hookId) {
-    const request = msg.data?.request;
     if (maintenance.active || msg.data?.phase !== 'payload') return allow(msg.hookId);
+    const { sessionId, request, route } = msg.data;
     if (request?.type === 'response.create' && request.generate === false) {
       noteStage('prewarm');
       return allow(msg.hookId);
     }
     stats.requests++;
-    if (request?.previous_response_id || request?.conversation) {
-      noteStage('incremental');
+    const context = contextBySession.get(sessionId);
+    const payload = { at: Date.now() };
+    const switched = routeChanged(context, route) || routeChanged(views.get(sessionId)?.route, route);
+    if (switched) views.delete(sessionId);
+    latestPayloads.delete(sessionId);
+    latestPayloads.set(sessionId, payload);
+    if (latestPayloads.size>128) latestPayloads.delete(latestPayloads.keys().next().value);
+    receiptCandidates.delete(sessionId);
+    const turn = activeTurns.get(sessionId);
+    if (turn) turn.requests++;
+    const bypass = reason => {
+      rememberBypass(sessionId, payload, route, reason);
+      noteStage(reason);
       return allow(msg.hookId);
+    };
+    if (request?.previous_response_id || request?.conversation) {
+      return bypass('incremental');
     }
     if (!Number.isFinite(msg.deadline) || Date.now()+40 >= msg.deadline) {
-      noteStage('deadline');
-      return allow(msg.hookId);
+      return bypass('deadline');
     }
+    if (switched) clearTurnMetrics(sessionId, payload.at);
     // A shorter budget may expire before another session releases the queue.
     let waiting = true, timer;
     const expired = new Promise(resolve => {
       timer = setTimeout(() => {
         waiting = false;
-        noteStage('deadline');
-        resolve(allow(msg.hookId));
+        resolve(bypass('deadline'));
       }, msg.deadline - Date.now() - 40);
     });
     const next = queue.then(() => {
       clearTimeout(timer);
-      if (waiting) return handle(msg);
+      if (waiting) return handle(msg, payload);
     });
     queue = next.catch(() => {});
     return Promise.race([next, expired]);
@@ -812,7 +1295,7 @@ cindy.onHostMessage(msg=>{
     return applied.then(() => write);
   }
   if (msg.type !== 'tool-call') return;
-  if (msg.tool === 'read_turn_usage') return handle(msg);
+  if (msg.tool === 'read_turn_usage' || msg.tool === 'status') return handle(msg);
   const next=queue.then(()=>handle(msg));queue=next.catch(()=>{});return next;
 });
 if (cindy.ui) {
@@ -866,8 +1349,11 @@ async function maintain(data){
         maintenance.phase=importing?'importing':'exporting';
         publishMaintenance();
         const method=importing?'runtime/migration-import':'runtime/migration-export';
+        await flushActivity();
         maintenance.migration=await maintenanceRpc(method,params);
         if(importing){
+          activityReady=undefined;
+          activityRevision=0;
           views.clear();
           clearContext();
           historyBySession.clear();
@@ -916,7 +1402,7 @@ async function maintain(data){
 
 const pendingChecks = new Set();
 const pendingSessionReads = new Set();
-let overviewRequest;
+let overviewRequest, measuredRequest;
 async function readNative(method, params) {
   const cfg = await settings();
   await maintenanceRpc('runtime/open', await runtimeParams(cfg));
@@ -930,8 +1416,18 @@ channel.onmessage = async ({ data }) => {
     (typeof data.id!=='string'||!/^[a-f0-9]{64}$/.test(data.id)))return;
   if(data.type==='update-component'&&(typeof data.id!=='string'||!stableTag.test(data.id)))return;
   if(['maintenance-status','update-component','rollback-component','remove-component','export-local-state','import-local-state'].includes(data.type))return maintain(data);
+  if (data.type === 'status' || data.type === 'dashboard') await flushActivity();
   if (data.type === 'status') {
     channel.postMessage({ from: 'brain', reqId: data.reqId, ok: true, stats: runtimeStatus() });
+    return;
+  }
+  if (data.type === 'measured-overview') {
+    if (pendingSessionReads.has(data.reqId)) return;
+    pendingSessionReads.add(data.reqId);
+    measuredRequest ??= measuredOverview().catch(()=>null).finally(()=>{ measuredRequest = undefined; });
+    const usage = await measuredRequest;
+    pendingSessionReads.delete(data.reqId);
+    channel.postMessage({from:'brain',reqId:data.reqId,ok:!!usage,usage});
     return;
   }
   if (data.type === 'native-overview') {
@@ -975,7 +1471,7 @@ channel.onmessage = async ({ data }) => {
     channel.postMessage({ from: 'brain', reqId: data.reqId, ok: true, stats: {
       requests: stats.requests, received: stats.received, transforms: stats.transforms,
       stages:{...stages}, lastReason:stats.lastReason,
-      errors: stats.errors, engineVersion: stats.engineVersion, tracked: sessions.length,
+      errors: stats.errors, engineVersion: stats.engineVersion, tracked: sessions.length, historyAvailable:!activityError,
       recentCompressed: compressed.length ? compressed.reduce((sum, count) => sum + count, 0) : null,
       recentRecovered, ...reportedUsage,
     }, protocols: [...protocols.values()], sessions, events: recentEvents.slice() });

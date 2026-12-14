@@ -13,6 +13,7 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
   const child = spawn(process.execPath, [entry], {
     stdio: ['pipe', 'pipe', 'pipe'], env,
   });
+  let stopped = false;
   const waiting = new Map();
   const notifications = new Set();
   let sequence = 0;
@@ -28,6 +29,7 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
   return {
     onNotification(listener){notifications.add(listener);return()=>notifications.delete(listener);},
     request(method, params) {
+      if (stopped) return Promise.resolve({error:{message:'Worker stopped'}});
       const id = ++sequence;
       return new Promise(resolve => {
         const done = message => { clearTimeout(timer); waiting.delete(id); resolve(message); };
@@ -37,6 +39,7 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
       });
     },
     async stop() {
+      stopped = true;
       if (child.exitCode !== null || child.signalCode !== null) return;
       await new Promise(resolve => { child.once('exit', resolve); child.kill(); });
     },
@@ -44,7 +47,7 @@ export function startWorker(env, {entry=path.join(root,'plugin/node/worker.cjs')
 }
 
 export function createHost({ kv = {}, resolveSession = () => { throw Error('Unavailable target'); }, worker,
-  latestRelease = () => ({ tag_name: 'v9.9.9' }), contextStatus = false, modelCatalog = [], chatHistory, now = Date.now,
+  latestRelease = () => ({ tag_name: 'v9.9.9' }), contextStatus = false, modelCatalog = [], chatHistory, capabilities, now = Date.now,
   instanceId = '_ns__local__billion-candy' } = {}) {
   let listener, channel;
   const host = { kv: { ...kv }, verdicts: [], nodeCalls: [], nodeReplies: [], summaries: [], posts: [] };
@@ -65,7 +68,7 @@ export function createHost({ kv = {}, resolveSession = () => { throw Error('Unav
     } },
     fetch: async () => ({ ok: true, status: 200, body: JSON.stringify(latestRelease()) }),
   };
-  if (chatHistory) cindy.host = { call: chatHistory };
+  if (chatHistory) cindy.host = { call: chatHistory, capabilities };
   if (contextStatus) {
     host.contributions = new Map();
     host.usageContributions = new Map();

@@ -9,6 +9,36 @@ const {atomic,digest:hash,read}=require('./component-store.cjs');
 const {readCompressionSettings}=require('./compression-config.cjs');
 const {OwnerMigration,ownerKeyPattern}=require('./owner-migration.cjs');
 const uploads=new Map();
+const usageOffers = new Map();
+function scopeKey(sessionId, target, format) {
+  return hash(JSON.stringify(target.kind === 'bot'
+    ? [lineage, target.id, sessionId, format]
+    : {owner:lineage,kind:'task',sessionId,format}));
+}
+
+// Verify against the current owner's on-disk bindings before asking Cindy
+// for history. Neither a matching display name nor a bot directory entry suffices.
+function boundCompanions(candidates) {
+  if (!Array.isArray(candidates) || candidates.length > 100) return [];
+  return candidates.filter(({sessionId,id}) => {
+    if (typeof sessionId !== 'string' || !sessionId || typeof id !== 'string' || !id) return false;
+    return ['responses','anthropic','openai','google'].some(format => {
+      const key = scopeKey(sessionId,{kind:'bot',id},format);
+      const anchor = read(path.join(manager.dataRoot,'anchors',key+'.json'));
+      return !!anchor?.generation && Array.isArray(anchor.fingerprints);
+    });
+  }).map(item => item.sessionId);
+}
+
+async function settleUsage({sessionId, requestId, messageId, counts, price}) {
+  const offer = usageOffers.get(sessionId);
+  if (!offer || offer.requestId !== requestId || offer.epoch !== manager.epoch ||
+      typeof messageId !== 'string' || !messageId || !counts) return false;
+  usageOffers.delete(sessionId);
+  const applied = await api.settleUsage(offer.binding,offer.format,hash(messageId),counts,price);
+  if (applied) await api.flush();
+  return applied;
+}
 const initialHome=os.homedir();
 const configDirectory=process.env.XDG_CONFIG_HOME||path.join(initialHome,'.config');
 const originalDataRoot=process.env.BILLION_CANDY_TEST_ROOT||path.join(initialHome,'.local','share','billion-candy');
@@ -49,7 +79,7 @@ async function open(key, runtimeNamespace){
   for(const name of ['home','config','data','state','cache','tmp','anchors'])fs.mkdirSync(path.join(root,name),{recursive:true,mode:0o700});
   manager=createManager(root,config);
   await manager.open();
-  api=Object.fromEntries(['receive','prepare','rpc','flush'].map(method=>[method,(...args)=>manager.call(method,...args)]));
+  api=Object.fromEntries(['receive','prepare','rpc','flush','settleUsage'].map(method=>[method,(...args)=>manager.call(method,...args)]));
   return {ready:true,component:manager.status()};
 }
 
@@ -83,6 +113,26 @@ async function transfer(method,{ownerKey,namespace:runtimeNamespace}) {
   migration=undefined;
   await open(ownerKey,runtimeNamespace);
   return result;
+}
+
+// This diagnostic snapshot survives plugin and engine upgrades. Keep it
+// outside component checkpoints so rollback cannot rewind the counters.
+function activity({ownerKey, namespace:runtimeNamespace, snapshot}) {
+  selectOwner(ownerKey,runtimeNamespace);
+  const dir = path.join(root,'activity');
+  const file = path.join(dir,'history.json');
+  const current = read(file);
+  if (fs.existsSync(file) && current?.schema !== 1) throw Error('Unreadable activity history');
+  if (!snapshot) return current ?? null;
+  if (snapshot.schema !== 1 || !Array.isArray(snapshot.events) || snapshot.events.length > 100 ||
+      !Array.isArray(snapshot.sessions) || snapshot.sessions.length > 128 ||
+      !Number.isSafeInteger(snapshot.revision) || snapshot.revision !== (current?.revision ?? 0) + 1)
+    throw Error('Stale activity snapshot');
+  fs.mkdirSync(originalDataRoot,{recursive:true,mode:0o700});
+  migration.ensureRoot();
+  fs.mkdirSync(dir,{recursive:true,mode:0o700});
+  atomic(file,snapshot);
+  return snapshot.revision;
 }
 
 function companionUsage({ownerKey, namespace:runtimeNamespace, sessionId, sample}) {
@@ -143,7 +193,7 @@ function renameResponses(body, gateway, unwrap, original) {
   const to = unwrap ? { name: 'mcp__bili__compress' } : gateway;
   for (const item of body.input) {
     if (gateway.name === 'exec' && item?.type === 'custom_tool_call' && item.name === from.name &&
-        item.namespace === undefined && typeof item.input === 'string' && item.call_id) {
+        item.namespace === from.namespace && typeof item.input === 'string' && item.call_id) {
       // Parse only the literal Cindy wrapper. Never evaluate historical JS.
       if (unwrap) {
         const args = compressionArguments(JSON.stringify({input:item.input}), true, 'exec');
@@ -155,6 +205,8 @@ function renameResponses(body, gateway, unwrap, original) {
         item.input = original.get(item.call_id);
       }
       item.name = to.name;
+      if (to.namespace) item.namespace = to.namespace;
+      else delete item.namespace;
       continue;
     }
     if (item?.type !== 'function_call' || item.name !== from.name || item.namespace !== from.namespace ||
@@ -290,6 +342,7 @@ async function dispatch(method,params){
   if(method==='initialize')return {protocolVersion:'2024-11-05',capabilities:{tools:{}},serverInfo:{name:'billion-candy',version:__CANDY_PLUGIN_VERSION__}};
   if(method==='tools/list')return {tools:[]};
   if(method==='runtime/open')return open(params.ownerKey,params.namespace);
+  if(method==='runtime/activity')return activity(params);
   if(method==='runtime/companion-usage')return companionUsage(params);
   if(['runtime/migration-status','runtime/migration-export','runtime/migration-import'].includes(method))return transfer(method,params);
   if(!api)throw Error('Runtime not open');
@@ -297,6 +350,8 @@ async function dispatch(method,params){
   // Settings can select the verified bundled release by tag. Component paths
   // stay private to the worker and are never supplied by the settings page.
   if(method==='component/status')return manager.status();
+  if(method==='runtime/bound-companions')return boundCompanions(params.candidates);
+  if(method==='runtime/settle-usage')return settleUsage(params);
   if(method==='runtime/overview')return manager.diagnose('overview');
   if (method === 'runtime/sessions') {
     const q = typeof params.q === 'string' ? params.q.slice(0, 160) : '';
@@ -325,6 +380,7 @@ async function dispatch(method,params){
   const {sessionId,target,wireName,wireNamespace,wireCustom,wireToolSummary,deferredGateway,googleSdk,request,pending}=JSON.parse(upload.text);
   if(typeof sessionId!=='string'||!sessionId||typeof target?.id!=='string'||!target.id||
     (target.kind!=='bot'&&(target.kind!=='task'||target.id!==sessionId)))throw Error('Invalid session binding');
+  usageOffers.delete(sessionId);
   const startedAt = performance.now();
   const nativeRequest=googleSdk?geminiSdkWireRequest(request):request;
   const receipt=await api.receive({request:nativeRequest,estimateInput:true});
@@ -335,9 +391,7 @@ async function dispatch(method,params){
   if((receipt.format!=='anthropic'&&!responses&&!chat&&!google)||!wireName||namespace===undefined)return observed('received',0);
   if(request.previous_response_id||request.conversation)return observed('received',0);
   // Keep the existing canonical keys and store individually enabled tasks separately.
-  const scope=hash(JSON.stringify(target.kind==='bot'
-    ? [lineage,target.id,sessionId,receipt.format]
-    : {owner:lineage,kind:'task',sessionId,format:receipt.format}));
+  const scope=scopeKey(sessionId,target,receipt.format);
   const file=path.join(manager.dataRoot,'anchors',scope+'.json');
   const conversation=google?request.contents:responses?request.input:undefined;
   const prints=conversation?conversation.map(item=>hash(JSON.stringify(item))):fingerprints(request.messages);
@@ -419,6 +473,11 @@ async function dispatch(method,params){
     view.request.system=Array.isArray(view.request.system)?[...view.request.system,{type:'text',text:note}]:[{type:'text',text:view.request.system??''},{type:'text',text:note}];
   }
   await api.flush();atomic(file,{generation,fingerprints:prints});
+  if(manager.status().adapterVersion >= 6) {
+    usageOffers.set(sessionId,{binding,format:receipt.format,requestId:params.id,epoch:manager.epoch});
+    if(usageOffers.size>128)usageOffers.delete(usageOffers.keys().next().value);
+    view.usageRequestId=params.id;
+  }
   return {...view,...observed(view.blocks?'folded':'prepared',view.blocks),nativeSessionId:binding,outcome:outcome??null};
 }
 createInterface({input:process.stdin}).on('line',line=>{

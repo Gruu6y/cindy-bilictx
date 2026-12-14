@@ -85,6 +85,7 @@ async function main() {
   if (!isDeepStrictEqual(module.componentInfo, info)) throw Error('Component identity mismatch');
   const api = diagnostics ? module.createDiagnostics() : await module.createNativeEngine();
   const methods = diagnostics ? ['overview','sessions','sessionDetail'] : ['receive','prepare','rpc','flush'];
+  if (!diagnostics && info.adapterVersion >= 6) methods.push('settleUsage');
   for (const name of methods) if (typeof api[name]!=='function') throw Error('Engine ABI mismatch');
   if (!diagnostics) {
     const tools = await api.rpc('tools/list');

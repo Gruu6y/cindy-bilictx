@@ -99,7 +99,7 @@ test('formal package: native folding in main chats and individually selected tas
     await host.emit(endTurn(usage,'another-chat'));
     assert.equal(host.contributions.get('canonical'),foldedStatus);
     await host.emit(endTurn(usage));
-    assert.equal(host.usageContributions.get('canonical').title,'20.7K tok · 缓存命中 39.6%');
+    assert.equal(host.usageContributions.get('canonical').title,'20.7K tok · 缓存命中率 39.6%');
     const measuredTurn = {input:12000,output:450,cached:8000,created:200,total:20650,hitPct:100*8000/20200};
     assert.deepEqual((await readUsage(host)).turn,measuredTurn);
     assert.deepEqual((await readUsage(host)).history,{ ...measuredTurn, turns: 1, cacheTurns: 1 });
@@ -107,7 +107,7 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal((await readUsage(host)).history.turns,1);
     assert.deepEqual(await readUsage(host,'another-chat'),{});
     await host.emit(startTurn());
-    assert.equal((await readUsage(host)).context.processingMs,undefined);
+    assert.equal((await readUsage(host)).context?.processingMs,undefined);
     await host.emit({type:'ui-consumers',consumers:[{id:'bili-context',sessionId:'canonical'},{id:'bili-context',sessionId:'another-chat'},{id:'bili-context',sessionId:'selected-task'}]});
     assert.equal(host.contributions.get('another-chat').visible,false);
 
@@ -147,13 +147,19 @@ test('formal package: native folding in main chats and individually selected tas
     assert(dashboard.events.some(event=>event.state==='folded' && event.sessionId==='canonical'));
     assert(!JSON.stringify(dashboard).includes('FORMAL_NATIVE_SUMMARY'));
     assert(!JSON.stringify(dashboard).includes(raw.messages[1].content));
-    assert.equal(host.nodeCalls.length,beforeDisabled);
+    assert(host.nodeCalls.slice(beforeDisabled).every(call=>call.method==='runtime/activity'));
     // A new worker and browser instance must restore only this owner's lineage.
     await worker.stop();worker=startWorker(env);
     const restored=createHost({worker,kv:host.kv,resolveSession,contextStatus:true,modelCatalog:[
-      {id:'synthetic',agent:'codex',providerId:'fixture-a',contextWindow:500000},
+      {id:'synthetic',agent:'codex',providerId:'fixture-a',contextWindow:272000},
       {id:'synthetic',agent:'codex',providerId:'fixture-b',contextWindow:270000},
     ]});
+    const savedDashboard=(await restored.fromSettings({type:'dashboard',reqId:'saved'}))[0];
+    assert.deepEqual(JSON.parse(JSON.stringify(savedDashboard.stats.stages)),JSON.parse(JSON.stringify(dashboard.stats.stages)));
+    assert.equal(savedDashboard.stats.inputTokens,12000);
+    assert.equal(savedDashboard.stats.requests,dashboard.stats.requests);
+    assert.equal(JSON.stringify(savedDashboard.events),JSON.stringify(dashboard.events));
+    assert.equal(JSON.stringify(savedDashboard.sessions),JSON.stringify(dashboard.sessions));
     const restoredUsage = await readUsage(restored);
     assert.equal(restoredUsage.turn,undefined);
     assert.deepEqual(restoredUsage.history,{ ...measuredTurn, turns: 1, cacheTurns: 1 });
@@ -197,7 +203,7 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal((await readUsage(restored)).context.compressed,0);
     assert.deepEqual((await readUsage(restored)).context.recentFolds,[]);
     await restored.emit(endTurn(usage,'canonical',1));
-    assert.equal((await readUsage(restored)).context.processingMs,undefined);
+    assert.equal((await readUsage(restored)).context?.processingMs,undefined);
     assert.equal((await readUsage(restored)).history.turns,1);
     // Other protocols really enter the native decoder, but never masquerade as folding.
     const responses={model:'synthetic',input:[{role:'user',content:[{type:'input_text',text:'Synthetic Responses receipt'}]}]};
@@ -208,10 +214,13 @@ test('formal package: native folding in main chats and individually selected tas
     assert.equal((await restored.emit(responsesEvent))[0].action,'allow');
     await new Promise(setImmediate);
     assert.equal(JSON.stringify(responses),originalResponses);
-    assert.equal(restored.contributions.get('canonical').title,'上下文 —');
-    assert.equal((await readUsage(restored)).context.limit,500000);
-    assert.equal((await readUsage(restored)).context.percent,undefined);
-    assert.match(restored.usageContributions.get('canonical').title,/^输入 ≈[1-9]\d* tok$/);
+    const fallback=(await readUsage(restored)).context;
+    assert.equal(fallback.limit,undefined);
+    assert.equal(fallback.source,'request-input');
+    assert.ok(fallback.used>0);
+    assert.equal(fallback.percent,undefined);
+    assert.match(restored.contributions.get('canonical').title,/^上下文 ≈[1-9]\d* tok$/);
+    assert.match(restored.usageContributions.get('canonical').title,/^请求输入估算 ≈[1-9]\d* tok$/);
     await restored.emit(endTurn({ inputTokens:500, outputTokens:20 }));
     assert.deepEqual((await readUsage(restored)).turn,{input:500,output:20});
     assert.deepEqual((await readUsage(restored)).history,{
@@ -630,15 +639,15 @@ test('companion popovers use saved Cindy usage without a turn-end event', async 
   assert.equal(settled.turn.total,96771);
   assert.equal(settled.turn.cached,96512);
   assert.equal(settled.turn.hitPct,100*96512/96765);
-  assert.equal(host.usageContributions.get('canonical').title,'96.8K tok · 缓存命中 99.7%');
-  assert.deepEqual(settled.context,{limit:500000,used:96771,percent:19,source:'last-request'});
-  assert.equal(host.contributions.get('canonical').title,'上下文 ≈19%');
+  assert.equal(host.usageContributions.get('canonical').title,'96.8K tok · 缓存命中率 99.7%');
+  assert.deepEqual(settled.context,{used:96771,source:'last-request'});
+  assert.equal(host.contributions.get('canonical').title,'上下文 ≈96.8K tok');
+  assert.equal((await read('context')).compression.state,'waiting','saved history alone cannot diagnose hook delivery');
   recent = [second,message('r2','u2'),...recent];
   now += 3500;
   const history = await read('history');
   assert.equal(history.turn.total,1620);
-  assert.equal(history.context.limit,500000);
-  assert.equal(history.context.percent,undefined);
+  assert.equal(history.context,undefined);
   assert.deepEqual(history.history,{
     total:98391,turns:2,cacheTurns:2,input:1053,output:406,cached:96912,created:20,hitPct:100*96912/97985,
   });

@@ -1,4 +1,5 @@
 // Unmodified upstream prepare/tool APIs; no provider forwarding or summary model calls.
+import { beforeReceipt, stampPrice, settleEconomics, receiptTotals, readEconomics } from './economics.mjs';
 import { countSystemAndToolsTokens, createEngineContext } from '../../upstream/billion-context/src/server.ts';
 import { loadOptions } from '../../upstream/billion-context/src/config.ts';
 import { estimateCoreMessages } from '../../upstream/billion-context/src/preflight.ts';
@@ -12,7 +13,7 @@ import { prepareResponses } from '../../upstream/billion-context/src/server/prep
 import { prepareGoogle } from '../../upstream/billion-context/src/server/prepare-google.ts';
 import { prepareOpenai } from '../../upstream/billion-context/src/server/prepare-openai.ts';
 import { hasCompactionPrompt, hasCompactionTrigger } from '../../upstream/billion-context/src/codex-compact.ts';
-import { handlePluginManifest, handlePluginTool, preparePluginWireMetadata, recordPluginSession, rememberPluginMessages } from '../../upstream/billion-context/src/plugin.ts';
+import { applyUsageSample, handlePluginManifest, handlePluginTool, preparePluginWireMetadata, recordPluginSession, rememberPluginMessages } from '../../upstream/billion-context/src/plugin.ts';
 import { flushAllSessions, getSessionAsync, listSessions, markDirty, storeEffectiveConfig, withSessionLock } from '../../upstream/billion-context/src/session.ts';
 import { detectWireFormat, anthropicToCore, openaiToCore, responsesToCore, googleToCore, extractSystem } from 'acp-kernel/wire';
 
@@ -160,6 +161,29 @@ export async function createNativeEngine() {
         { core: engine.core, config: globalConfig, log: engine.log, inlineLane: true });
       return { content: [{ type: 'text', text: JSON.stringify(res.value) }], isError: res.statusCode >= 400 || res.value.ok === false };
     },
+    async settleUsage(sessionId, format, receipt, counts, price) {
+      // Only the resident writer may settle the most recently prepared request.
+      const session = listSessions().find(s => s.id === sessionId);
+      if (!active.has(sessionId) || !session || session.restored || session.meta.protocol !== format) return false;
+      const { input, cached, created = 0, output } = counts;
+      const total = input + cached + created;
+      if (![input, cached, created, output, total].every(n => Number.isSafeInteger(n) && n >= 0) || !total) return false;
+      return withSessionLock(session, async () => {
+        if (session.metadata.cindyReceipt === receipt) return false;
+        const before = beforeReceipt(session);
+        const profile = stampPrice(session,price,created);
+        // Cindy reports uncached reads separately. Responses, Chat and Google
+        // include cached tokens in wire input, Anthropic bills separate segments.
+        applyUsageSample(session, {
+          inputTokens: format === 'anthropic' ? input : total,
+          cachedTokens: cached, creationTokens: created, outputTokens: output,
+        }, format);
+        session.metadata.cindyReceipt = receipt;
+        settleEconomics(session,before,profile);
+        markDirty(session);
+        return true;
+      });
+    },
     async flush() {
       await flushAllSessions();
       return listSessions().filter(session => !session.restored).map(session => session.id);
@@ -177,13 +201,12 @@ export function createDiagnostics() {
       return {
         sessions: o.sessions, live: sessions.filter(session => live.has(session.id)).length,
         requests: o.requests, blocks: o.blocks, foldsTotal: o.foldsTotal,
-        grossSavedTotal: o.grossSavedTotal, savedEstimated: o.savedEstimated, netSavedTotal: o.netSavedTotal,
-        hasFoldData: o.hasFoldData, repayTotal: o.repayTotal, summaryCostTotal: o.summaryCostTotal,
+        grossSavedTotal: o.grossSavedTotal, savedEstimated: o.savedEstimated,
+        ...await receiptTotals(sessions),
         hitPct: o.hitPct, inputTokens: o.inputTokens, cachedTokens: o.cachedTokens, outputTokens: o.outputTokens,
         missNewTotal: o.missNewTotal, missCompTotal: o.missCompTotal, missTtlTotal: o.missTtlTotal,
         missInputTotal: o.missInputTotal, missSplitUsdTotal: o.missSplitUsdTotal,
         costUsdTotal: o.costUsdTotal, costUsdSplitTotal: o.costUsdSplitTotal,
-        savedUsdTotal: o.savedUsdTotal, savedUsdGrossTotal: o.savedUsdGrossTotal, paybackUsdTotal: o.paybackUsdTotal,
         byProtocol: o.byProtocol,
       };
     },
@@ -201,9 +224,13 @@ export function createDiagnostics() {
     async sessionDetail(liveIds, id) {
       const detail = await buildSessionDetail(id);
       if (!detail) return null;
-      const { inputTokens, cachedTokens, outputTokens, cacheHitPct, grossSaved, netSaved, costUsd, storageMode } = detail;
+      const { inputTokens, cachedTokens, outputTokens, cacheHitPct, grossSaved, costUsd, storageMode } = detail;
+      const economics = await readEconomics(detail);
       return {
-        ...sessionSummary(detail, liveIds.includes(id)), inputTokens, cachedTokens, outputTokens, cacheHitPct, grossSaved, netSaved,
+        ...sessionSummary(detail, liveIds.includes(id)), inputTokens, cachedTokens, outputTokens, cacheHitPct,
+        grossSaved:economics?.gross ?? grossSaved,
+        netSaved:economics ? economics.gross-economics.replay-economics.summaries : undefined,
+        paybackUsd:economics?.priced && economics.priced===economics.receipts ? economics.saved-economics.spent : undefined,
         costUsd: costUsd?.total, storageMode,
         folds: (detail.ledger?.folds ?? []).slice(-20).reverse()
           .map(({ seq, at, S, sigma, savedSoFar }) => ({ seq, at, originalTokens: S, summaryTokens: sigma, savedSoFar })),

@@ -17,7 +17,7 @@ export async function buildComponent({upstream,out,commit,tag}) {
   const kernelVersion=JSON.parse(readFileSync(path.join(upstream,'kernel/package.json'),'utf8')).version;
   if(tag!=='v'+version||!/^[a-f0-9]{40}$/.test(commit))throw Error('Component source/version mismatch');
   const source={repository:'ranxianglei/billion-context',tag,commit};
-  const info={apiVersion:1,stateSchema:1,adapterVersion:5,version,kernelVersion,source};
+  const info={apiVersion:1,stateSchema:1,adapterVersion:7,version,kernelVersion,source};
   const kernel=path.join(upstream,'kernel/src');
   mkdirSync(path.join(out,'licenses'),{recursive:true});
   await build({bundle:true,platform:'node',format:'cjs',target:'node22',legalComments:'inline',logLevel:'warning',

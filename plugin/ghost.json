@@ -4,7 +4,7 @@
   "name": "billion-context",
   "description": "Native Bili context compression for authorized companion main chats and individually enabled tasks. Preserves original history with no extra summary model.",
   "whenToUse": "Submit native Bili compression summaries in the current authorized conversation or check billion-context compression status.",
-  "version": "0.3.1",
+  "version": "0.3.4",
   "minCindyVersion": "0.1.165",
   "entry": "main.js",
   "launch": "resident",
@@ -32,7 +32,7 @@
       "will-model-request"
     ]
   },
-  "releaseNotes": "修复新版 Codex 代码模式下完整请求仅被解析、无法进入 Bili 压缩流程的问题。设置页显示候选范围、压缩提示、摘要提交和应用次数，并说明请求放行原因。增量请求和预热无需等待完整请求处理。修复历史权限变化和跨轮刷新时用量显示过期的问题。保留原有授权、压缩阈值和本地引擎选择。",
+  "releaseNotes": "修复切换 Codex 线路或重试后仍显示旧上下文、延迟回执覆盖新读数的问题。主对话状态栏可见时自动刷新用量。上下文小窗和 status 分别显示用量来源与压缩状态。输入估算仅显示 Token 数。支持识别 Codex 历史中重复出现的相同工具声明。",
   "mcpApps": {
     "ui": {
       "resources": [
@@ -111,7 +111,7 @@
     },
     {
       "name": "status",
-      "description": "Read billion-context compression counters and native integration status, without chat text or credentials.",
+      "description": "Read instance counters, the current companion chat’s compression status and any available context estimate with its source. Excludes chat text and credentials.",
       "parameters": {
         "type": "object",
         "additionalProperties": false

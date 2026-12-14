@@ -583,7 +583,7 @@
 
   <dl class="kv-card">
     <div class="kv-row"><dt id="used-label"></dt><dd id="used">—</dd></div>
-    <div class="kv-row"><dt id="limit-label"></dt><dd id="limit">—</dd></div>
+    <div class="kv-row" id="limit-row"><dt id="limit-label"></dt><dd id="limit">—</dd></div>
     <div class="kv-row" id="time-row" hidden><dt id="time-label"></dt><dd id="time"></dd></div>
     <div class="kv-row is-highlight" id="compressed-row" hidden><dt id="compressed-label"></dt><dd id="compressed"></dd></div>
   </dl>
@@ -641,7 +641,8 @@
 
     if (page === 'context') {
       const { used, limit, percent, source, processingMs, compressed, recentFolds = [] } = details?.context ?? {};
-      const fromLastRequest = source === 'last-request';
+      const fromInput = source === 'request-input';
+      const fromLastRequest = fromInput || source === 'last-request';
       set('context-title', title);
       set('occupancy', zh ? '窗口占用' : 'used');
       const sourcePill = find('source-pill');
@@ -649,12 +650,14 @@
         sourcePill.textContent = zh ? 'Bili 估算' : 'Bili estimate';
         sourcePill.hidden = false;
       } else if (fromLastRequest) {
-        sourcePill.textContent = zh ? '单次请求估算' : 'Single-request';
+        sourcePill.textContent = fromInput ? (zh ? '输入估算' : 'Input estimate')
+          : (zh ? 'Cindy 单次请求估算' : 'Cindy single-request estimate');
         sourcePill.hidden = false;
       } else {
         sourcePill.hidden = true;
       }
       set('percent', known(percent) ? (fromLastRequest ? '≈' : '') + percent + '%' : '—');
+      find('capacity').hidden = !known(percent);
       find('arc').setAttribute('stroke-dasharray', `${Math.max(0, Math.min(100, percent ?? 0))} 100`);
       find('arc').style.visibility = percent > 0 ? 'visible' : 'hidden';
       find('capacity').dataset.level = percent > 90 ? 'high' : percent > 70 ? 'elevated' : '';
@@ -665,20 +668,19 @@
       } else {
         fraction.hidden = true;
       }
-      set('used-label', fromLastRequest ? (zh ? '已用（按上次单次请求估算）' : 'Used (last single-request estimate)')
-        : (zh ? '已用（Bili 估算）' : 'Used (Bili estimate)'));
-      set('limit-label', fromLastRequest ? (zh ? '模型目录窗口' : 'Catalog window capacity')
-        : (zh ? '窗口上限' : 'Window capacity'));
+      set('used-label', zh ? '上下文用量' : 'Context usage');
+      set('limit-label', zh ? '窗口上限' : 'Window limit');
       set('used', known(used) ? '≈ ' + tokens(used) : '—');
       set('limit', tokens(limit));
+      find('limit-row').hidden = !known(limit);
       find('time-row').hidden = !known(processingMs);
       set('time-label', zh ? '本轮 Bili 耗时' : 'Bili time this turn');
       set('time', processingMs < 1000 ? `${Math.round(processingMs)} ms` : `${(processingMs / 1000).toFixed(2)} s`);
       find('compressed-row').hidden = !known(compressed);
-      set('compressed-label', zh ? '累计压缩' : 'Compressed total');
+      set('compressed-label', zh ? '累计压缩 Token' : 'Total compressed tokens');
       set('compressed', tokens(compressed));
       find('recent').hidden = !recentFolds.length;
-      set('recent-label', zh ? '最近压缩 · 原文 → 摘要' : 'Recent folds · original → summary');
+      set('recent-label', zh ? '近期压缩记录 · 原文 → 摘要' : 'Recent folds · Original → summary');
       const clock = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' });
       find('folds').replaceChildren(...recentFolds.map(({ at, originalTokens, summaryTokens }) => {
         const item = document.createElement('li');
@@ -707,9 +709,18 @@
         return item;
       }));
       const noteEl = find('context-note');
-      const noteText = failed ? unavailable : loading ? waiting : known(used) ? ''
-        : historyNote || (!details?.context ? (zh ? '等待 Bili 获取上下文数据。' : 'Waiting for Bili context data.')
-        : (zh ? '当前模型没有提供可用的上下文占用。' : 'Context occupancy is unavailable for this model.'));
+      const compression = details?.compression;
+      let compressionNote = '';
+      if (compression?.state === 'available') compressionNote = zh ? 'Bili 压缩已就绪。' : 'Bili compression is ready.';
+      if (compression?.state === 'waiting') compressionNote = zh ? 'Bili 尚未收到本轮模型请求正文。' : 'Bili is waiting for a model request body.';
+      if (compression?.state === 'unavailable') {
+        compressionNote = compression.reason === 'no-payload'
+          ? (zh ? '本轮未收到模型请求正文，Bili 压缩不可用。' : 'Bili compression is unavailable because no model request body arrived this turn.')
+          : (zh ? '当前没有可用于 Bili 压缩的请求。' : 'No current request is available for Bili compression.');
+      }
+      const usageNote = !known(used) ? historyNote || (compression?.state === 'unavailable'
+        ? (zh ? '当前上下文用量不可读。' : 'Current context usage is unavailable.') : '') : '';
+      const noteText = failed ? unavailable : loading ? waiting : [usageNote, compressionNote].filter(Boolean).join(' ');
       noteEl.textContent = noteText;
       noteEl.dataset.state = failed ? 'error' : loading ? 'loading' : '';
       noteEl.hidden = !noteText;
@@ -725,10 +736,10 @@
     }
     const historical = period === 'history';
     const usage = (historical ? details?.history : details?.turn) ?? {};
-    set('total-label', historical ? (zh ? '累计总 Token' : 'Total tokens') : (zh ? '本轮总 Token' : 'Turn tokens'));
+    set('total-label', zh ? '总 Token' : 'Total tokens');
     const labels = zh
-      ? ['缓存命中', '未缓存输入', '缓存读取', '缓存写入', '输出', '请求输入估算']
-      : ['Cache hit', 'Uncached input', 'Cache reads', 'Cache writes', 'Output', 'Estimated request input'];
+      ? ['缓存命中率', '未缓存输入 Token', '缓存读取 Token', '缓存写入 Token', '输出 Token', '请求输入估算']
+      : ['Cache hit rate', 'Uncached input tokens', 'Cache read tokens', 'Cache write tokens', 'Output tokens', 'Estimated request input'];
     ['hit', 'input', 'cached', 'created', 'output', 'estimate'].forEach((id, index) => set(id + '-label', labels[index]));
 
     set('total', known(usage.total) ? compact.format(usage.total) + ' tok'
