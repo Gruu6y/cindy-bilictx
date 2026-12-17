@@ -5,7 +5,7 @@ const path = require('node:path');
 const {randomUUID} = require('node:crypto');
 const {isDeepStrictEqual} = require('node:util');
 const {Worker} = require('node:worker_threads');
-const {atomic,digest,read,syncDirectory} = require('./component-store.cjs');
+const {atomic,digest,read,syncDirectory,syncFile} = require('./component-store.cjs');
 
 const API_VERSION=1, STATE_SCHEMA=1;
 const FILES=['engine.cjs','package.json','licenses/billion-context-LICENSE.txt','licenses/acp-kernel-LICENSE.txt'];
@@ -138,9 +138,7 @@ class ComponentManager {
       fs.mkdirSync(path.join(stage,'licenses'));
       for(const name of ['component.json',...FILES])fs.copyFileSync(path.join(component.directory,name),path.join(stage,name),fs.constants.COPYFILE_EXCL);
       inspect(stage,component.id);
-      for(const name of ['component.json',...FILES]) {
-        const fd=fs.openSync(path.join(stage,name),'r');try{fs.fsyncSync(fd);}finally{fs.closeSync(fd);}
-      }
+      for(const name of ['component.json',...FILES]) syncFile(path.join(stage,name));
       syncDirectory(path.join(stage,'licenses'));
       syncDirectory(stage);
       fs.renameSync(stage,destination);

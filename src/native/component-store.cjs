@@ -6,7 +6,13 @@ const {createHash, randomUUID} = require('node:crypto');
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 function syncDirectory(directory) {
+  if (process.platform === 'win32') return;
   const fd = fs.openSync(directory, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+function syncFile(file) {
+  // Windows calls FlushFileBuffers, which rejects read-only handles with EPERM.
+  const fd = fs.openSync(file, process.platform === 'win32' ? 'r+' : 'r');
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 function atomic(file, value) {
@@ -27,4 +33,4 @@ function read(file) {
     return digest(value.data) === value.sha256 ? JSON.parse(value.data) : undefined;
   } catch {}
 }
-module.exports = {atomic, digest, read, syncDirectory};
+module.exports = {atomic, digest, read, syncDirectory, syncFile};

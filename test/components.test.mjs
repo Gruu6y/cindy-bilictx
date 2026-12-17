@@ -7,6 +7,7 @@ import {execFileSync} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
+import * as tar from 'tar';
 import {buildComponent} from '../scripts/component.mjs';
 import {createHost,startWorker,payloadEvent,root} from './harness.mjs';
 import {compressionTuning,textConversation} from './fixtures.mjs';
@@ -42,7 +43,7 @@ async function fixture(targetTag='v0.1.218') {
       const commit=execFileSync('git',['-C',repository,'rev-parse',tag+'^{commit}'],{encoding:'utf8'}).trim();
       const archive=path.join(directory,tag+'.tar');
       execFileSync('git',['-C',repository,'archive','-o',archive,tag]);
-      execFileSync('tar',['-xf',archive,'-C',upstream]);
+      await tar.extract({file:archive,cwd:upstream});
       fs.unlinkSync(archive);
       await buildComponent({upstream,out,commit,tag});
     }

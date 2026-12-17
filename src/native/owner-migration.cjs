@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const {atomic, digest, read, syncDirectory} = require('./component-store.cjs');
+const {atomic, digest, read, syncDirectory, syncFile} = require('./component-store.cjs');
 
 const ownerKeyPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const snapshotName = 'local-state';
@@ -51,10 +51,7 @@ function syncTree(directory) {
   for (const entry of fs.readdirSync(directory,{withFileTypes:true})) {
     const file = path.join(directory,entry.name);
     if (entry.isDirectory()) syncTree(file);
-    else {
-      const fd = fs.openSync(file,'r');
-      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-    }
+    else syncFile(file);
   }
   syncDirectory(directory);
 }
